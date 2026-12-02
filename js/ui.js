@@ -1,932 +1,1266 @@
+/**
+ * ============================================================================
+ * UI.JS — INTERFACE (V5)
+ * ============================================================================
+ *  - Só a aba ativa é redesenhada (renderAll → header + aba atual).
+ *  - tick() roda a cada segundo e só mexe em textos/barras/estado de botões.
+ *  - Botões sensíveis a recursos usam data-need-* e são reavaliados no tick.
+ *  - Todo texto vindo de save/nuvem passa por escapeHtml.
+ */
 import { GameConfig } from './config.js';
 import { Formulas } from './formulas.js';
 import { WorldSystems } from './systems.js';
 import { AbyssEngine, ABYSS_SPECIES, BESTIARY_MILESTONES } from './abyss.js';
 import { StateManager } from './state.js';
-import { SafeMath } from './utils.js';
+import { SafeMath, escapeHtml } from './utils.js';
 import { iconHTML, hydrateStaticIcons } from './icons.js';
 import { CloudSync } from './supabase.js';
+import { Narrative } from './narrative.js';
+import { FX } from './fx.js';
 
 const STAT_META = [
-  { key: 'strength',  label: 'Força',      iconKey: 'stats.strength', tone: 'crimson', desc: 'Dano físico e sangramento.' },
-  { key: 'defense',   label: 'Defesa',     iconKey: 'stats.defense',  tone: 'moon',    desc: 'Reduz dano recebido.' },
-  { key: 'agility',   label: 'Agilidade',  iconKey: 'stats.agility',  tone: 'energy',  desc: 'Esquiva e chance crítica.' },
-  { key: 'vitality',  label: 'Vitalidade', iconKey: 'stats.vitality', tone: 'hp',      desc: 'Aumenta o HP máximo.' }
+  { key: 'strength', label: 'Força', iconKey: 'stats.strength', tone: 'crimson', desc: 'Dano físico e sangramento.' },
+  { key: 'defense', label: 'Defesa', iconKey: 'stats.defense', tone: 'moon', desc: 'Reduz dano recebido.' },
+  { key: 'agility', label: 'Agilidade', iconKey: 'stats.agility', tone: 'energy', desc: 'Esquiva e chance crítica.' },
+  { key: 'vitality', label: 'Vitalidade', iconKey: 'stats.vitality', tone: 'hp', desc: 'Aumenta o HP máximo.' }
 ];
-
 const SLOT_NAMES = { weapon: 'Arma', armor: 'Armadura', relic: 'Relíquia' };
 const STAT_SHORT = { strength: 'FOR', defense: 'DEF', agility: 'AGI', vitality: 'VIT' };
+const SUBTABS = {
+  hunt: ['hunt', 'abyss', 'bestiary', 'quests'],
+  work: ['work', 'clan'],
+  prestige: ['awaken', 'challenges'],
+  settings: ['stats', 'backup']
+};
+const PREFIX = { hunt: 'h', work: 'd', prestige: 'p', settings: 's' };
+const TAB_IDS = ['tab-character', 'tab-hunt', 'tab-work', 'tab-prestige', 'tab-market', 'tab-settings'];
+
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => SafeMath.formatNumber(n);
+const pad = (v) => String(v).padStart(2, '0');
+const hms = (s) => `${pad(Math.floor(s / 3600))}:${pad(Math.floor((s % 3600) / 60))}:${pad(Math.floor(s % 60))}`;
+const itemIcon = (item) => item.iconKey || (item.type === 'consumable' ? 'items.potionSmall' : `items.${item.slot}`);
+const gold = (size = 'xs') => iconHTML('currency.gold', { size, tone: 'gold' });
 
 export const UI = {
   selectedWorkHours: 1,
   selectedExpHours: 2,
   selectedExpRegion: 'catacombs',
   selectedSquad: new Set(),
+  subtab: { hunt: 'hunt', work: 'work', market: 'shop', prestige: 'awaken', settings: 'stats' },
+  activeTab: 'tab-character',
 
-  huntSubtab: 'hunt',
-  domainSubtab: 'work',
-  marketSubtab: 'shop',
-  prestigeSubtab: 'awaken',
-  settingsSubtab: 'stats',
+  cb: null,
+  game: null,
+  _headerFrozen: false,
+  _combat: null,       // { timer, frames, i, onDone, res }
+  _toastQueue: [],
+  _toastBusy: false,
+  _dialogResolve: null,
+  _bound: false,
 
-  _toastTimer: null,
-
-  bindGlobalEvents(callbacks) {
+  // ==========================================================================
+  // BIND
+  // ==========================================================================
+  bind(callbacks, game) {
+    this.cb = callbacks;
+    this.game = game;
+    if (this._bound) return;
+    this._bound = true;
     hydrateStaticIcons(document);
 
+    // gesto do usuário libera o áudio
+    document.addEventListener('pointerdown', () => FX.unlock(), { passive: true });
+
+    // navegação inferior
     document.querySelectorAll('.nav-btn').forEach(btn => {
       btn.addEventListener('click', () => {
-        document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
-        document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
-        document.getElementById(btn.dataset.tab).classList.add('active');
-        btn.classList.add('active');
+        this.activeTab = btn.dataset.tab;
+        TAB_IDS.forEach(id => $(id).classList.toggle('active', id === this.activeTab));
+        document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b === btn));
+        FX.play('click');
+        this.renderTab(this.activeTab);
+        window.scrollTo?.(0, 0);
       });
     });
 
-    document.getElementById('btn-choose-vampire').addEventListener('click', () => callbacks.onCreateChar('vampire'));
-    document.getElementById('btn-choose-werewolf').addEventListener('click', () => callbacks.onCreateChar('werewolf'));
-
-    ['hunt', 'abyss', 'bestiary', 'quests'].forEach(sub => {
-      document.getElementById(`subtab-h-${sub}`).addEventListener('click', () => {
-        this.huntSubtab = sub;
-        this.renderHuntSection(callbacks);
+    // sub-abas
+    Object.entries(SUBTABS).forEach(([tab, subs]) => {
+      subs.forEach(sub => {
+        $(`subtab-${PREFIX[tab]}-${sub}`)?.addEventListener('click', () => {
+          this.subtab[tab] = sub;
+          this.renderTab(`tab-${tab === 'hunt' ? 'hunt' : tab}`);
+        });
       });
     });
-
-    ['work', 'clan'].forEach(sub => {
-      document.getElementById(`subtab-d-${sub}`).addEventListener('click', () => {
-        this.domainSubtab = sub;
-        this.renderDomainSection(callbacks);
-      });
-    });
-
     ['shop', 'inventory', 'forge'].forEach(sub => {
-      document.getElementById(`subtab-m-${sub}`).addEventListener('click', () => {
-        this.marketSubtab = sub;
-        this.renderMarketSection(callbacks);
-      });
+      $(`subtab-m-${sub}`).addEventListener('click', () => { this.subtab.market = sub; this.renderTab('tab-market'); });
     });
 
-    ['awaken', 'challenges'].forEach(sub => {
-      document.getElementById(`subtab-p-${sub}`).addEventListener('click', () => {
-        this.prestigeSubtab = sub;
-        this.renderPrestigeSection(callbacks);
-      });
+    // criação de personagem + prólogo
+    const startFaction = (faction) => {
+      const raw = $('player-name-input').value;
+      const name = raw.trim().replace(/[<>]/g, '').slice(0, 18) || (faction === 'vampire' ? 'Vladislav' : 'Fenrir');
+      FX.unlock();
+      this.showPrologue(faction, name);
+    };
+    $('btn-choose-vampire').addEventListener('click', () => startFaction('vampire'));
+    $('btn-choose-werewolf').addEventListener('click', () => startFaction('werewolf'));
+    $('btn-onboard-login')?.addEventListener('click', () => {
+      this.cb.onOnboardLogin?.($('onboard-email').value.trim(), $('onboard-password').value);
     });
 
-    ['stats', 'backup'].forEach(sub => {
-      document.getElementById(`subtab-s-${sub}`).addEventListener('click', () => {
-        this.settingsSubtab = sub;
-        this.renderSettingsSection(callbacks);
-      });
-    });
-
-    document.querySelectorAll('.work-option-btn').forEach(btn => {
+    // trabalho
+    document.querySelectorAll('.work-option-btn[data-hours]').forEach(btn => {
       btn.addEventListener('click', () => {
         this.selectedWorkHours = Number(btn.dataset.hours);
-        document.querySelectorAll('.work-option-btn').forEach(b => b.classList.remove('selected'));
-        btn.classList.add('selected');
+        document.querySelectorAll('#work-setup-panel .work-option-btn').forEach(b => b.classList.toggle('selected', b === btn));
       });
     });
-    document.getElementById('btn-start-work').addEventListener('click', () => callbacks.onStartWork(this.selectedWorkHours));
-    document.getElementById('btn-claim-work').addEventListener('click', () => callbacks.onClaimWork());
+    $('btn-start-work').addEventListener('click', () => this.cb.onStartWork(this.selectedWorkHours));
+    $('btn-claim-work').addEventListener('click', () => this.cb.onClaimWork());
 
-    document.getElementById('btn-recruit-follower').addEventListener('click', () => callbacks.onRecruitFollower());
+    // clã & expedições
+    $('btn-recruit-follower').addEventListener('click', () => this.cb.onRecruitFollower());
     document.querySelectorAll('.exp-dur-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         this.selectedExpHours = Number(btn.dataset.hours);
-        document.querySelectorAll('.exp-dur-btn').forEach(b => b.classList.remove('selected'));
-        btn.classList.add('selected');
+        document.querySelectorAll('.exp-dur-btn').forEach(b => b.classList.toggle('selected', b === btn));
+        this.updateSquadInfo();
       });
     });
-    document.getElementById('btn-start-expedition').addEventListener('click', () => {
-      callbacks.onStartExpedition(this.selectedExpRegion, Array.from(this.selectedSquad), this.selectedExpHours);
+    $('btn-start-expedition').addEventListener('click', () => {
+      this.cb.onStartExpedition(this.selectedExpRegion, Array.from(this.selectedSquad), this.selectedExpHours);
     });
-    document.getElementById('btn-claim-expedition').addEventListener('click', () => callbacks.onClaimExpedition());
+    $('btn-claim-expedition').addEventListener('click', () => this.cb.onClaimExpedition());
 
-    document.getElementById('btn-refresh-targets').addEventListener('click', () => callbacks.onRefreshTargets());
-    document.getElementById('btn-auto-hunt').addEventListener('click', () => callbacks.onAutoHunt());
-    document.getElementById('btn-fight-boss').addEventListener('click', () => callbacks.onFightBoss());
-    document.getElementById('btn-fight-abyss').addEventListener('click', () => callbacks.onFightAbyss());
+    // combate
+    $('btn-refresh-targets').addEventListener('click', () => this.cb.onRefreshTargets());
+    $('btn-auto-hunt').addEventListener('click', () => this.cb.onAutoHunt());
+    $('btn-fight-boss').addEventListener('click', () => this.cb.onFightBoss());
+    $('btn-fight-abyss').addEventListener('click', () => this.cb.onFightAbyss());
+    $('btn-abyss-prev')?.addEventListener('click', () => this.cb.onAbyssNav(-1));
+    $('btn-abyss-next')?.addEventListener('click', () => this.cb.onAbyssNav(1));
+    $('btn-abyss-top')?.addEventListener('click', () => this.cb.onAbyssNav('top'));
+    $('btn-skip-combat')?.addEventListener('click', () => this.skipCombat());
 
-    document.getElementById('btn-refresh-shop').addEventListener('click', () => callbacks.onRefreshShop());
-    document.getElementById('btn-awaken').addEventListener('click', () => callbacks.onAwaken());
+    $('btn-refresh-shop').addEventListener('click', () => this.cb.onRefreshShop());
+    $('btn-awaken').addEventListener('click', () => this.cb.onAwaken());
 
-    // Cloud Sync (Supabase)
-    document.getElementById('btn-cloud-login')?.addEventListener('click', () => {
-      const email = document.getElementById('cloud-email').value.trim();
-      const pass = document.getElementById('cloud-password').value;
-      callbacks.onCloudLogin?.(email, pass);
-    });
-    document.getElementById('btn-cloud-register')?.addEventListener('click', () => {
-      const email = document.getElementById('cloud-email').value.trim();
-      const pass = document.getElementById('cloud-password').value;
-      callbacks.onCloudRegister?.(email, pass);
-    });
-    document.getElementById('btn-cloud-push')?.addEventListener('click', () => callbacks.onCloudPush?.());
-    document.getElementById('btn-cloud-pull')?.addEventListener('click', () => callbacks.onCloudPull?.());
-    document.getElementById('btn-cloud-logout')?.addEventListener('click', () => callbacks.onCloudLogout?.());
+    // nuvem
+    const creds = () => [$('cloud-email').value.trim(), $('cloud-password').value];
+    $('btn-cloud-login').addEventListener('click', () => this.cb.onCloudLogin(...creds()));
+    $('btn-cloud-register').addEventListener('click', () => this.cb.onCloudRegister(...creds()));
+    $('btn-cloud-push').addEventListener('click', () => this.cb.onCloudPush());
+    $('btn-cloud-pull').addEventListener('click', () => this.cb.onCloudPull());
+    $('btn-cloud-logout').addEventListener('click', () => this.cb.onCloudLogout());
+    $('btn-cloud-resume')?.addEventListener('click', () => this.cb.onCloudResume());
 
-    document.getElementById('btn-export-save').addEventListener('click', () => {
-      const code = StateManager.exportBase64();
-      const box = document.getElementById('save-data-textarea');
-      box.value = code;
+    // backup
+    $('btn-export-save').addEventListener('click', () => {
+      const box = $('save-data-textarea');
+      box.value = StateManager.exportBase64();
       box.select();
-      this.showToast('Save v4.1 exportado!');
+      this.showToast('Save exportado! Copie o código e guarde-o em lugar seguro.');
     });
-    document.getElementById('btn-import-save').addEventListener('click', () => {
+    $('btn-import-save').addEventListener('click', async () => {
+      const code = $('save-data-textarea').value;
+      if (!code.trim()) { this.showToast('Cole o código do save na caixa primeiro.'); return; }
+      const ok = await this.confirm({
+        title: 'Importar save?',
+        html: '<p>O progresso <strong>deste aparelho</strong> será substituído pelo do código colado.</p>',
+        okLabel: 'Importar', danger: true
+      });
+      if (!ok) return;
       try {
-        StateManager.importBase64(document.getElementById('save-data-textarea').value);
-        callbacks.onAfterImport();
+        StateManager.importBase64(code);
+        this.cb.onAfterImport();
         this.showToast('Save importado com sucesso!');
       } catch (e) {
         this.showToast(`Erro: ${e.message}`);
       }
     });
-    document.getElementById('btn-run-tests').addEventListener('click', () => callbacks.onRunTests());
-    document.getElementById('btn-reset-save').addEventListener('click', () => callbacks.onResetGame());
-    document.getElementById('btn-close-modal').addEventListener('click', () => {
-      document.getElementById('offline-modal').classList.add('hidden');
+    $('btn-run-tests').addEventListener('click', () => this.cb.onRunTests());
+    $('btn-reset-save').addEventListener('click', () => this.cb.onResetGame());
+    $('btn-close-modal').addEventListener('click', () => $('offline-modal').classList.add('hidden'));
+
+    // opções de efeitos (por aparelho)
+    [['opt-sfx', 'sfx'], ['opt-vibrate', 'vibrate'], ['opt-animate', 'animateCombat'], ['opt-ambient', 'ambient']].forEach(([id, key]) => {
+      const el = $(id);
+      if (!el) return;
+      el.checked = Boolean(FX.settings[key]);
+      el.addEventListener('change', () => { FX.unlock(); FX.set(key, el.checked); if (key === 'sfx' && el.checked) FX.play('click'); });
+    });
+
+    // diálogo: Esc fecha como "dismiss"
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this._dialogResolve) this._closeDialog(this._dialogDismiss);
     });
   },
 
+  // ==========================================================================
+  // TEMA / TELAS
+  // ==========================================================================
   applyFactionTheme(factionId) {
     document.body.classList.remove('faction-vampire', 'faction-werewolf');
     document.body.classList.add(`faction-${factionId}`);
   },
+  showFactionScreen() { $('faction-screen').classList.remove('hidden'); $('app').classList.add('hidden'); },
+  hideFactionScreen() { $('faction-screen').classList.add('hidden'); $('prologue-screen')?.classList.add('hidden'); $('app').classList.remove('hidden'); },
+  setOnboardMsg(text) { const el = $('onboard-cloud-msg'); if (el) el.textContent = text || ''; },
 
   triggerPulse(elementId, cssClass = 'pulse-highlight') {
-    const el = document.getElementById(elementId);
+    const el = $(elementId);
     if (!el) return;
     el.classList.remove(cssClass);
     void el.offsetWidth;
     el.classList.add(cssClass);
   },
 
-  renderAll(callbacks, huntTargets, currentBoss, calcWorkFn) {
-    this._lastHuntTargets = huntTargets;
-    this._lastBoss = currentBoss;
-    this._calcWorkFn = calcWorkFn;
-    if (callbacks) this._lastCallbacks = callbacks;
-    const cb = callbacks || this._lastCallbacks;
+  /** Prólogo com efeito de máquina de escrever; depois cria o personagem. */
+  showPrologue(faction, name) {
+    const screen = $('prologue-screen');
+    if (!screen) { this.cb.onCreateChar(faction, name); return; }
+    const p = Narrative.getPrologue(faction);
+    const lines = (p.lines || p.paragraphs || (Array.isArray(p) ? p : [String(p.text || '')])).map(String);
+    const title = p.title || (faction === 'vampire' ? 'A Sede Desperta' : 'A Lua Chama');
+    $('prologue-title').textContent = title;
+    const body = $('prologue-text');
+    body.textContent = '';
+    const btn = $('btn-prologue-go');
+    btn.textContent = 'Pular';
+    screen.classList.remove('hidden');
+    $('faction-screen').classList.add('hidden');
 
-    const state = StateManager.state;
-    const f = GameConfig.factions[state.faction];
-    const effStats = Formulas.getEffectiveStats(state);
-    const combat = Formulas.getCombatProfile(effStats, state.level, state);
-    const maxEnergy = Formulas.getMaxEnergy(state);
-    const moon = WorldSystems.getCurrentMoonPhase();
-
-    const factionTone = state.faction === 'werewolf' ? 'amber' : 'crimson';
-    document.getElementById('ui-avatar').innerHTML = iconHTML(f.iconKey || `factions.${state.faction}`, { size: 'md', tone: factionTone, glow: true });
-    document.getElementById('ui-name').textContent = state.name;
-
-    const awakenBadge = state.prestige.count > 0
-      ? ` • ${iconHTML('nav.prestige', { size: 'xs', tone: 'soul' })} ${state.prestige.count}`
-      : '';
-    const chalBadge = state.challenges?.active
-      ? ` • ${iconHTML('subtabs.challenges', { size: 'xs', tone: 'crimson' })}`
-      : '';
-    document.getElementById('ui-subtitle').innerHTML = `Nvl ${state.level} • ${f.name}${awakenBadge}${chalBadge}`;
-
-    const moonBadge = document.getElementById('ui-moon-badge');
-    moonBadge.innerHTML = `${iconHTML(moon.iconKey || `moon.${moon.id}`, { size: 'sm', tone: 'moon', glow: moon.id === 'full_moon' })} <span>${moon.name}</span>`;
-    moonBadge.title = moon.desc;
-
-    document.getElementById('ui-gold').textContent = SafeMath.formatNumber(state.gold);
-    document.getElementById('ui-xp').textContent = `${SafeMath.formatNumber(state.xp)}/${SafeMath.formatNumber(Formulas.xpToNextLevel(state.level))}`;
-    document.getElementById('ui-hp').textContent = `${SafeMath.formatNumber(state.currentHp)}/${SafeMath.formatNumber(combat.maxHp)}`;
-    document.getElementById('ui-energy').textContent = `${Math.floor(state.currentEnergy)}/${maxEnergy}`;
-
-    const chalBanner = document.getElementById('active-challenge-banner');
-    if (state.challenges?.active) {
-      const ch = GameConfig.prestige.challenges[state.challenges.active];
-      chalBanner.classList.remove('hidden');
-      chalBanner.innerHTML = `${iconHTML('subtabs.challenges', { size: 'xs', tone: 'crimson' })} <strong>Desafio Ativo: ${ch.name}</strong> — ${ch.restrictionDesc} (Meta: ${ch.goalDesc})`;
-    } else {
-      chalBanner.classList.add('hidden');
-    }
-
-    this.renderHeroTab(cb, effStats, combat);
-    this.renderHuntSection(cb);
-    this.renderDomainSection(cb);
-    this.renderPrestigeSection(cb);
-    this.renderMarketSection(cb);
-    this.renderSettingsSection(cb);
+    const full = lines.join('\n\n').replace(/\{name\}/g, name);
+    let i = 0, timer = null;
+    const animate = FX.settings.animateCombat;
+    const finish = () => { clearInterval(timer); timer = null; body.textContent = full; btn.textContent = 'Começar a jornada'; btn.dataset.done = '1'; };
+    if (!animate) finish();
+    else timer = setInterval(() => { i += 2; body.textContent = full.slice(0, i); if (i >= full.length) finish(); }, 28);
+    btn.dataset.done = animate ? '' : '1';
+    btn.onclick = () => {
+      if (!btn.dataset.done) { finish(); return; }
+      screen.classList.add('hidden');
+      this.cb.onCreateChar(faction, name);
+    };
   },
 
-  renderHeroTab(callbacks, effStats, combat) {
+  // ==========================================================================
+  // DIÁLOGOS
+  // ==========================================================================
+  dialog({ title, html, buttons, dismissValue = null }) {
+    return new Promise(resolve => {
+      if (this._dialogResolve) this._closeDialog(this._dialogDismiss);
+      $('dialog-title').textContent = title || '';
+      $('dialog-body').innerHTML = html || '';
+      const box = $('dialog-buttons');
+      box.innerHTML = '';
+      (buttons || []).forEach(b => {
+        const el = document.createElement('button');
+        el.className = `btn btn-block ${b.variant === 'primary' ? 'btn-primary' : ''} ${b.variant === 'danger' ? 'btn-danger' : ''}`;
+        el.textContent = b.label;
+        el.addEventListener('click', () => this._closeDialog(b.value));
+        box.appendChild(el);
+      });
+      this._dialogResolve = resolve;
+      this._dialogDismiss = dismissValue;
+      $('dialog-modal').classList.remove('hidden');
+      box.querySelector('button')?.focus();
+    });
+  },
+  _closeDialog(value) {
+    const r = this._dialogResolve;
+    this._dialogResolve = null;
+    $('dialog-modal').classList.add('hidden');
+    if (r) r(value);
+  },
+  confirm({ title, html, okLabel = 'Confirmar', cancelLabel = 'Cancelar', danger = false }) {
+    return this.dialog({
+      title, html,
+      buttons: [{ label: cancelLabel, value: false }, { label: okLabel, value: true, variant: danger ? 'danger' : 'primary' }],
+      dismissValue: false
+    });
+  },
+  syncChoiceDialog(decision, reasonText) {
+    const card = (label, s, rec) => `
+      <div class="sync-card ${rec ? 'recommended' : ''}">
+        <div class="sync-card-title">${label}${rec ? ' <span class="sync-rec">sugerido</span>' : ''}</div>
+        <div><strong>${escapeHtml(s.name)}</strong> • Nv ${s.level}${s.prestige ? ` • ${s.prestige} Despertar(es)` : ''}</div>
+        <div class="sync-sub">Abismo: ${s.clearedFloors} andares • Abates: ${fmt(s.kills)}</div>
+        <div class="sync-sub">${s.updatedAt ? new Date(s.updatedAt).toLocaleString('pt-BR') : 'sem data'}</div>
+      </div>`;
+    return this.dialog({
+      title: 'Dois heróis encontrados',
+      html: `<p>${escapeHtml(reasonText || '')}</p>
+             <div class="sync-grid">${card('Neste aparelho', decision.L, decision.recommended === 'local')}${card('Na nuvem', decision.R, decision.recommended === 'cloud')}</div>
+             <p class="sync-sub">Nada será sobrescrito sem a sua escolha.</p>`,
+      buttons: [
+        { label: 'Usar o da nuvem', value: 'cloud', variant: decision.recommended === 'cloud' ? 'primary' : '' },
+        { label: 'Manter o deste aparelho', value: 'local', variant: decision.recommended === 'local' ? 'primary' : '' },
+        { label: 'Decidir depois', value: 'later' }
+      ],
+      dismissValue: 'later'
+    });
+  },
+
+  // ==========================================================================
+  // TOASTS (fila)
+  // ==========================================================================
+  showToast(msg) {
+    this._toastQueue.push(String(msg));
+    if (this._toastQueue.length > 4) this._toastQueue.shift();
+    if (!this._toastBusy) this._nextToast();
+  },
+  _nextToast() {
+    const toast = $('toast');
+    const msg = this._toastQueue.shift();
+    if (!msg) { this._toastBusy = false; return; }
+    this._toastBusy = true;
+    toast.textContent = msg;
+    toast.classList.add('show');
+    setTimeout(() => {
+      toast.classList.remove('show');
+      setTimeout(() => this._nextToast(), 220);
+    }, Math.min(4200, 1800 + msg.length * 28));
+  },
+
+  showOfflineModal(html) {
+    $('offline-modal-text').innerHTML = html;
+    $('offline-modal').classList.remove('hidden');
+  },
+
+  // ==========================================================================
+  // RENDER GERAL
+  // ==========================================================================
+  freezeHeader() { this._headerFrozen = true; },
+  unfreezeHeader() { this._headerFrozen = false; this.updateHeader(); },
+
+  renderAll() {
+    if (!StateManager.state?.created) return;
+    if (!this._headerFrozen) this.updateHeader();
+    this.renderTab(this.activeTab);
+  },
+  renderTabIfActive(tabId) { if (this.activeTab === tabId) this.renderTab(tabId); },
+
+  renderTab(tabId) {
+    if (!StateManager.state?.created) return;
+    const s = StateManager.state;
+    switch (tabId) {
+      case 'tab-character': this.renderHeroTab(); break;
+      case 'tab-hunt': this.renderHuntSection(); break;
+      case 'tab-work': this.renderDomainSection(); break;
+      case 'tab-prestige': this.renderPrestigeSection(); break;
+      case 'tab-market': this.renderMarketSection(); break;
+      case 'tab-settings': this.renderSettingsSection(); break;
+      default: break;
+    }
+    void s;
+    this.applyNeeds();
+  },
+
+  updateHeader() {
+    const state = StateManager.state;
+    if (!state?.created) return;
+    const f = GameConfig.factions[state.faction];
+    const eff = Formulas.getEffectiveStats(state);
+    const combat = Formulas.getCombatProfile(eff, state.level, state);
+    const maxEnergy = Formulas.getMaxEnergy(state);
+    const info = WorldSystems.getMoonInfo();
+    const moon = info.phase;
+
+    const tone = state.faction === 'werewolf' ? 'amber' : 'crimson';
+    const avatarKey = `${f.iconKey || state.faction}|${tone}`;
+    if (this._avatarKey !== avatarKey) {
+      $('ui-avatar').innerHTML = iconHTML(f.iconKey || `factions.${state.faction}`, { size: 'md', tone, glow: true });
+      this._avatarKey = avatarKey;
+    }
+    $('ui-name').textContent = state.name;
+    const title = Narrative.getTitle(state.lifetime);
+    const awaken = state.prestige.count > 0 ? ` • ${iconHTML('nav.prestige', { size: 'xs', tone: 'soul' })} ${state.prestige.count}` : '';
+    const chal = state.challenges?.active ? ` • ${iconHTML('subtabs.challenges', { size: 'xs', tone: 'crimson' })}` : '';
+    const sub = `Nv ${state.level} • ${escapeHtml(f.name)}${awaken}${chal}${title ? `<br><em class="char-title">${escapeHtml(title)}</em>` : ''}`;
+    if (this._subKey !== sub) { $('ui-subtitle').innerHTML = sub; this._subKey = sub; }
+
+    const mins = Math.max(0, Math.ceil(info.msLeft / 60000));
+    const left = mins >= 60 ? `${Math.floor(mins / 60)}h${pad(mins % 60)}` : `${mins}min`;
+    const moonHtml = `${iconHTML(moon.iconKey || `moon.${moon.id}`, { size: 'sm', tone: 'moon', glow: moon.id === 'full_moon' })} <span>${escapeHtml(moon.name)}</span> <small class="moon-left">${left}</small>`;
+    if (this._moonKey !== moonHtml) {
+      const badge = $('ui-moon-badge');
+      badge.innerHTML = moonHtml;
+      badge.title = `${moon.desc} Próxima: ${info.next.name}.`;
+      this._moonKey = moonHtml;
+    }
+
+    $('ui-gold').textContent = fmt(state.gold);
+    $('ui-xp').textContent = `${fmt(state.xp)}/${fmt(Formulas.xpToNextLevel(state.level))}`;
+    $('ui-hp').textContent = `${fmt(state.currentHp)}/${fmt(combat.maxHp)}`;
+    $('ui-energy').textContent = `${Math.floor(state.currentEnergy)}/${maxEnergy}`;
+
+    const banner = $('active-challenge-banner');
+    if (state.challenges?.active) {
+      const ch = GameConfig.prestige.challenges[state.challenges.active];
+      banner.classList.remove('hidden');
+      banner.innerHTML = `${iconHTML('subtabs.challenges', { size: 'xs', tone: 'crimson' })} <strong>Desafio Ativo: ${escapeHtml(ch.name)}</strong> — ${escapeHtml(ch.restrictionDesc)} (Meta: ${escapeHtml(ch.goalDesc)})`;
+    } else banner.classList.add('hidden');
+  },
+
+  // ==========================================================================
+  // TICK (1s) — só números, barras e estado de botões
+  // ==========================================================================
+  tick() {
+    const state = StateManager.state;
+    if (!state?.created) return;
+    if (!this._headerFrozen) this.updateHeader();
+    const now = Date.now();
+
+    if (this.activeTab === 'tab-work') {
+      this.updateWorkPanel();
+      if (state.expedition) this.updateExpeditionPanel(now);
+    }
+    if (this.activeTab === 'tab-hunt' && this.subtab.hunt === 'hunt') this.updateBossButton();
+    if (this.activeTab === 'tab-character') this.updateHeroDerived();
+    if (this.activeTab === 'tab-settings' && this.subtab.settings === 'backup') this.updateCloudCard();
+    this.applyNeeds();
+  },
+
+  /** Reavalia disponibilidade de botões marcados com data-need-*. */
+  applyNeeds() {
+    const s = StateManager.state;
+    if (!s) return;
+    const res = { gold: s.gold, scrap: s.materials.scrap, energy: s.currentEnergy, essence: s.prestige.essence, shards: s.materials.lunarShards };
+    const idle = s.activity.type === 'idle';
+    document.querySelectorAll('[data-need]').forEach(el => {
+      let ok = el.dataset.hard !== '1';
+      if (ok && el.dataset.idle === '1' && !idle) ok = false;
+      if (ok) {
+        for (const k of Object.keys(res)) {
+          const need = el.dataset[`need${k[0].toUpperCase()}${k.slice(1)}`];
+          if (need !== undefined && res[k] < Number(need)) { ok = false; break; }
+        }
+      }
+      if (el.disabled === ok) el.disabled = !ok;
+    });
+  },
+
+  // ==========================================================================
+  // SUB-ABAS
+  // ==========================================================================
+  _applySubtabs(tab) {
+    const p = PREFIX[tab];
+    SUBTABS[tab].forEach(sub => {
+      $(`subtab-${p}-${sub}`)?.classList.toggle('btn-primary', this.subtab[tab] === sub);
+      const panel = $(`panel-${p}-${sub}`);
+      if (panel) panel.style.display = this.subtab[tab] === sub ? 'block' : 'none';
+    });
+  },
+
+  // ==========================================================================
+  // HERÓI
+  // ==========================================================================
+  renderHeroTab() {
     const state = StateManager.state;
     const f = GameConfig.factions[state.faction];
-    const isBareHands = state.challenges?.active === 'bare_hands';
+    const eff = Formulas.getEffectiveStats(state);
+    const bare = state.challenges?.active === 'bare_hands';
 
-    const equipContainer = document.getElementById('equipped-slots');
-    equipContainer.innerHTML = '';
-
+    const equip = $('equipped-slots');
+    equip.innerHTML = '';
     ['weapon', 'armor', 'relic'].forEach(slot => {
-      const locked = isBareHands && (slot === 'weapon' || slot === 'relic');
+      const locked = bare && (slot === 'weapon' || slot === 'relic');
       const item = state.equipment[slot];
-      const upgTag = item && item.upgradeLevel > 0 ? ` +${item.upgradeLevel}` : '';
-      const runeIcons = item?.runes?.map(rId => {
-        const rMeta = GameConfig.runeCatalog.find(r => r.id === rId);
-        return rMeta ? iconHTML(rMeta.iconKey, { size: 'xs', tone: 'soul' }) : '';
-      }).join('') || '';
-      const itemIconKey = item?.iconKey || `items.${slot}`;
-      const effItemStats = item ? WorldSystems.getItemEffectiveStats(item) : null;
-
       const box = document.createElement('div');
-      box.className = 'equip-slot-box';
-      if (locked) {
-        box.style.opacity = '0.45';
-        box.style.borderColor = 'var(--danger)';
-      }
-
+      box.className = `equip-slot-box ${locked ? 'locked' : ''}`;
       if (item) {
+        const runes = (item.runes || []).map(rId => {
+          const m = GameConfig.runeCatalog.find(r => r.id === rId);
+          return m ? iconHTML(m.iconKey, { size: 'xs', tone: 'soul' }) : '';
+        }).join('');
+        const tags = `${item.upgradeLevel > 0 ? ` +${item.upgradeLevel}` : ''}${item.temper > 0 ? ' ☾'.repeat(item.temper) : ''}`;
         box.innerHTML = `
           <div class="equip-slot-label">${SLOT_NAMES[slot]}</div>
-          <div class="rarity-${item.rarity}" style="font-weight:700; font-size:0.78rem;">${iconHTML(itemIconKey, { size: 'sm', active: true })} ${item.name}${upgTag}</div>
-          <div style="font-size:0.65rem; color:var(--text-secondary); margin-top:2px;">${this.formatStatsInline(effItemStats)} ${runeIcons}</div>
-          <button class="btn btn-sm" data-unequip="${slot}" style="margin-top:6px; width:100%; padding:3px 6px; font-size:0.68rem;">Tirar</button>
-        `;
-        box.querySelector('[data-unequip]').addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          callbacks?.onUnequipItem?.(slot);
-        });
+          <div class="rarity-${escapeHtml(item.rarity)} equip-name">${iconHTML(itemIcon(item), { size: 'sm', active: true })} ${escapeHtml(item.name)}${tags}</div>
+          <div class="equip-stats">${this.formatStatsInline(WorldSystems.getItemEffectiveStats(item))} ${runes}</div>
+          <button class="btn btn-sm equip-btn" data-unequip="${slot}">Tirar</button>`;
+        box.querySelector('[data-unequip]').addEventListener('click', (ev) => { ev.stopPropagation(); this.cb.onUnequipItem(slot); });
       } else {
         box.innerHTML = `
           <div class="equip-slot-label">${SLOT_NAMES[slot]} ${locked ? iconHTML('actions.lock', { size: 'xs', tone: 'crimson' }) : ''}</div>
-          <div style="color:var(--text-muted); font-size:0.74rem; margin-top:4px;">${locked ? 'Bloqueado' : 'Vazio'}</div>
-        `;
+          <div class="equip-empty">${locked ? 'Bloqueado' : 'Vazio'}</div>`;
       }
-
-      equipContainer.appendChild(box);
+      equip.appendChild(box);
     });
 
-    document.getElementById('ui-faction-bonus').textContent = f.bonusDesc;
-    const statsList = document.getElementById('stats-list');
-    statsList.innerHTML = '';
-
+    $('ui-faction-bonus').textContent = f.bonusDesc;
+    const list = $('stats-list');
+    list.innerHTML = '';
     STAT_META.forEach(meta => {
-      const baseVal = state.stats[meta.key];
-      const effVal = effStats[meta.key];
-      const cost = Formulas.statUpgradeCost(baseVal, state);
-      const diff = effVal - baseVal;
-      const canBuy = state.gold >= cost && state.activity.type === 'idle';
-
+      const base = state.stats[meta.key];
+      const cost = Formulas.statUpgradeCost(base, state);
+      const diff = eff[meta.key] - base;
       const row = document.createElement('div');
       row.className = 'stat-row';
       row.innerHTML = `
         <div class="stat-info">
-          <h4>${iconHTML(meta.iconKey, { size: 'sm', tone: meta.tone })} ${meta.label}: <span class="stat-val">${SafeMath.formatNumber(baseVal)}</span>
-            ${diff > 0 ? `<small style="color:var(--success)">(+${SafeMath.formatNumber(diff)})</small>` : ''}
-          </h4>
+          <h4>${iconHTML(meta.iconKey, { size: 'sm', tone: meta.tone })} ${meta.label}: <span class="stat-val">${fmt(base)}</span>
+            ${diff > 0 ? `<small class="pos">(+${fmt(diff)})</small>` : ''}</h4>
           <p>${meta.desc}</p>
         </div>
-        <button class="btn btn-gold btn-sm" ${!canBuy ? 'disabled' : ''}>
-          +1 (${SafeMath.formatNumber(cost)} ${iconHTML('currency.gold', { size: 'xs', tone: 'gold', disabled: !canBuy })})
-        </button>
-      `;
-      row.querySelector('button').addEventListener('click', () => callbacks?.onUpgradeStat?.(meta.key));
-      statsList.appendChild(row);
+        <button class="btn btn-gold btn-sm" data-need data-idle="1" data-need-gold="${cost}">+1 (${fmt(cost)} ${gold()})</button>`;
+      row.querySelector('button').addEventListener('click', () => this.cb.onUpgradeStat(meta.key));
+      list.appendChild(row);
     });
 
-    const moon = WorldSystems.getCurrentMoonPhase();
-    document.getElementById('ui-moon-detail').innerHTML = `${iconHTML(moon.iconKey || `moon.${moon.id}`, { size: 'sm', tone: 'moon' })} <strong>${moon.name}:</strong> ${moon.desc}`;
-    document.getElementById('ui-derived-dmg').textContent = `${SafeMath.formatNumber(combat.minDmg)}-${SafeMath.formatNumber(combat.maxDmg)}`;
-    document.getElementById('ui-derived-def').textContent = SafeMath.formatNumber(combat.armor);
-    document.getElementById('ui-derived-dodge').textContent = `${(combat.dodgeChance * 100).toFixed(1)}%`;
-    document.getElementById('ui-derived-crit').textContent = `${(combat.critChance * 100).toFixed(1)}% (${(combat.critDamageMult * 100).toFixed(0)}%)`;
+    const info = WorldSystems.getMoonInfo();
+    const m = info.phase;
+    $('ui-moon-detail').innerHTML = `${iconHTML(m.iconKey || `moon.${m.id}`, { size: 'sm', tone: 'moon' })} <strong>${escapeHtml(m.name)}:</strong> ${escapeHtml(m.desc)}
+      <div class="moon-lore"><em>${escapeHtml(Narrative.moonLore(m.id))}</em></div>
+      <div class="moon-next">Próxima fase: <strong>${escapeHtml(info.next.name)}</strong> em <span id="ui-moon-countdown"></span></div>`;
+    this.updateHeroDerived();
   },
 
-  renderHuntSection(callbacks) {
-    ['hunt', 'abyss', 'bestiary', 'quests'].forEach(sub => {
-      document.getElementById(`subtab-h-${sub}`).classList.toggle('btn-primary', this.huntSubtab === sub);
-      document.getElementById(`panel-h-${sub}`).style.display = this.huntSubtab === sub ? 'block' : 'none';
-    });
-
+  updateHeroDerived() {
     const state = StateManager.state;
-    const targets = this._lastHuntTargets || [];
-    const boss = this._lastBoss;
+    const eff = Formulas.getEffectiveStats(state);
+    const c = Formulas.getCombatProfile(eff, state.level, state);
+    const set = (id, v) => { const el = $(id); if (el && el.textContent !== v) el.textContent = v; };
+    set('ui-derived-dmg', `${fmt(c.minDmg)}-${fmt(c.maxDmg)}`);
+    set('ui-derived-def', fmt(c.armor));
+    set('ui-derived-dodge', `${(c.dodgeChance * 100).toFixed(1)}%`);
+    set('ui-derived-crit', `${(c.critChance * 100).toFixed(1)}% (${(c.critDamageMult * 100).toFixed(0)}%)`);
+    const cd = $('ui-moon-countdown');
+    if (cd) cd.textContent = hms(Math.max(0, Math.floor(WorldSystems.getMoonInfo().msLeft / 1000)));
+  },
 
+  // ==========================================================================
+  // COMBATE / ABISMO / BESTIÁRIO / MISSÕES
+  // ==========================================================================
+  renderHuntSection() {
+    this._applySubtabs('hunt');
+    const state = StateManager.state;
+    const sub = this.subtab.hunt;
     const cost = GameConfig.curves.huntEnergyCost;
-    document.getElementById('ui-hunt-cost').innerHTML = `Custo: ${cost} ${iconHTML('stats.energy', { size: 'xs', tone: 'energy' })}`;
-    const list = document.getElementById('hunt-targets-list');
-    list.innerHTML = '';
 
-    targets.forEach(t => {
-      const targetIconKey = t.iconKey || 'combat.target';
-      const canHunt = state.currentEnergy >= cost && state.activity.type === 'idle';
-      const card = document.createElement('div');
-      card.className = 'target-card';
-      card.innerHTML = `
-        <div>
-          <div style="font-weight:700; font-size:0.85rem;">${iconHTML(targetIconKey, { size: 'sm' })} ${t.name} <span class="target-tier">${t.tier}</span></div>
-          <div style="font-size:0.7rem; color:var(--text-secondary);">Nvl ${t.level} (${t.difficultyLabel}) • FOR ${SafeMath.formatNumber(t.stats.strength)} | DEF ${SafeMath.formatNumber(t.stats.defense)}</div>
-        </div>
-        <button class="btn btn-primary btn-sm" ${!canHunt ? 'disabled' : ''}>${iconHTML('nav.hunt', { size: 'xs', disabled: !canHunt })} Caçar</button>
-      `;
-      card.querySelector('button').addEventListener('click', () => callbacks?.onHuntTarget?.(t));
-      list.appendChild(card);
-    });
-
-    if (boss) {
-      const bossCost = GameConfig.curves.bossEnergyCost;
-      const nowSec = Math.floor(Date.now() / 1000);
-      const cdRem = Math.max(0, (state.lastBossAttempt + GameConfig.curves.bossCooldownSec) - nowSec);
-      const canChallenge = cdRem === 0 && state.currentEnergy >= bossCost && state.activity.type === 'idle';
-      const bossIconKey = boss.iconKey || 'combat.boss';
-      document.getElementById('ui-boss-info').innerHTML = `
-        <strong style="color:var(--accent-secondary); font-size:0.9rem;">${iconHTML(bossIconKey, { size: 'sm', tone: 'gold', glow: true })} ${boss.name} (Nvl ${boss.level})</strong>
-        <div style="font-size:0.72rem; color:var(--text-secondary);">${boss.title} • Derrotados: ${state.bossesDefeated}</div>
-      `;
-      const btn = document.getElementById('btn-fight-boss');
-      btn.disabled = !canChallenge;
-      btn.innerHTML = cdRem > 0
-        ? `${iconHTML('actions.lock', { size: 'sm', disabled: true })} Recarga (${Math.ceil(cdRem / 60)}m)`
-        : `${iconHTML('combat.boss', { size: 'sm', tone: 'gold', disabled: !canChallenge })} Desafiar Chefe (${bossCost} ${iconHTML('stats.energy', { size: 'xs', tone: 'energy' })})`;
-    }
-
-    const abyssEnemy = AbyssEngine.generateFloorEnemy(state.abyss.floor);
-    document.getElementById('ui-abyss-floor').textContent = `Andar ${state.abyss.floor} (Recorde: ${state.abyss.maxFloor})`;
-    document.getElementById('ui-abyss-enemy').innerHTML = `
-      <div style="font-weight:700; font-size:0.92rem; color:${abyssEnemy.isMiniBoss ? 'var(--accent-secondary)' : 'var(--text-primary)'}">
-        ${iconHTML(abyssEnemy.iconKey, { size: 'sm', tone: abyssEnemy.isMiniBoss ? 'gold' : 'soul', glow: abyssEnemy.isMiniBoss })} ${abyssEnemy.name}
-      </div>
-      <div style="font-size:0.74rem; color:var(--text-secondary); margin-top:3px;">
-        FOR ${SafeMath.formatNumber(abyssEnemy.stats.strength)} | DEF ${SafeMath.formatNumber(abyssEnemy.stats.defense)} | VIT ${SafeMath.formatNumber(abyssEnemy.stats.vitality)}
-      </div>
-      ${abyssEnemy.mechanic ? `<div style="font-size:0.74rem; color:#fb7185; margin-top:4px;">${iconHTML('combat.warning', { size: 'xs', tone: 'amber' })} ${abyssEnemy.mechanic.name}: ${abyssEnemy.mechanic.desc}</div>` : ''}
-    `;
-
-    const bestiaryList = document.getElementById('bestiary-list');
-    bestiaryList.innerHTML = ABYSS_SPECIES.map(sp => {
-      const kills = state.bestiary[sp.id] || 0;
-      const nextMilestone = BESTIARY_MILESTONES.find(m => kills < m) || BESTIARY_MILESTONES[BESTIARY_MILESTONES.length - 1];
-      const tiers = BESTIARY_MILESTONES.filter(m => kills >= m).length;
-      const pct = Math.min(100, Math.floor((kills / nextMilestone) * 100));
-      return `
-        <div class="target-card" style="flex-direction:column; align-items:stretch;">
-          <div style="display:flex; justify-content:space-between; font-size:0.82rem;">
-            <strong>${iconHTML(sp.iconKey, { size: 'sm', tone: 'soul' })} ${sp.name} (Rank ${tiers}/4)</strong>
-            <span>${SafeMath.formatNumber(kills)} / ${SafeMath.formatNumber(nextMilestone)}</span>
+    if (sub === 'hunt') {
+      $('ui-hunt-cost').innerHTML = `Custo: ${cost} ${iconHTML('stats.energy', { size: 'xs', tone: 'energy' })}`;
+      const list = $('hunt-targets-list');
+      list.innerHTML = '';
+      (this.game.huntTargets || []).forEach(t => {
+        const card = document.createElement('div');
+        card.className = 'target-card';
+        card.innerHTML = `
+          <div>
+            <div class="target-name">${iconHTML(t.iconKey || 'combat.target', { size: 'sm' })} ${escapeHtml(t.name)} <span class="target-tier">${escapeHtml(t.tier)}</span></div>
+            <div class="target-sub">Nv ${t.level} (${escapeHtml(t.difficultyLabel)}) • FOR ${fmt(t.stats.strength)} | DEF ${fmt(t.stats.defense)}</div>
           </div>
-          <div style="font-size:0.71rem; color:var(--success);">${sp.desc}</div>
-          <div class="progress-track" style="margin:4px 0 0 0;"><div class="progress-fill" style="width:${pct}%"></div></div>
-        </div>
-      `;
-    }).join('');
-
-    const qList = document.getElementById('quests-list');
-    qList.innerHTML = '';
-    state.quests.forEach((q, idx) => {
-      const done = q.progress >= q.target;
-      const pct = Math.min(100, Math.floor((q.progress / q.target) * 100));
-      const questIconKey = q.iconKey || 'subtabs.quests';
-      const row = document.createElement('div');
-      row.className = 'target-card';
-      row.style.flexDirection = 'column';
-      row.style.alignItems = 'stretch';
-      row.innerHTML = `
-        <div style="display:flex; justify-content:space-between;">
-          <strong style="font-size:0.84rem;">${iconHTML(questIconKey, { size: 'sm', tone: 'gold' })} ${q.title}</strong>
-          <span style="font-size:0.72rem; color:var(--gold);">+${SafeMath.formatNumber(q.rewardGold)} ${iconHTML('currency.gold', { size: 'xs', tone: 'gold' })} +${SafeMath.formatNumber(q.rewardXp)} XP</span>
-        </div>
-        <div style="font-size:0.73rem; color:var(--text-secondary);">${q.desc} (${SafeMath.formatNumber(Math.min(q.progress, q.target))}/${SafeMath.formatNumber(q.target)})</div>
-        <div style="display:flex; align-items:center; gap:8px; margin-top:4px;">
-          <div class="progress-track" style="margin:0; flex:1;"><div class="progress-fill" style="width:${pct}%"></div></div>
-          <button class="btn btn-sm ${done ? 'btn-primary' : ''}" ${!done ? 'disabled' : ''}>${done ? 'Coletar' : `${pct}%`}</button>
-        </div>
-      `;
-      row.querySelector('button').addEventListener('click', () => callbacks?.onClaimQuest?.(idx));
-      qList.appendChild(row);
-    });
+          <button class="btn btn-primary btn-sm" data-need data-idle="1" data-need-energy="${cost}">${iconHTML('nav.hunt', { size: 'xs' })} Caçar</button>`;
+        card.querySelector('button').addEventListener('click', () => this.cb.onHuntTarget(t));
+        list.appendChild(card);
+      });
+      $('btn-auto-hunt').dataset.need = '1';
+      $('btn-auto-hunt').dataset.idle = '1';
+      $('btn-auto-hunt').dataset.needEnergy = String(cost);
+      $('btn-fight-boss').dataset.need = '1';
+      $('btn-fight-boss').dataset.idle = '1';
+      $('btn-fight-boss').dataset.needEnergy = String(GameConfig.curves.bossEnergyCost);
+      this.renderBossInfo();
+      this.updateBossButton();
+    } else if (sub === 'abyss') {
+      this.renderAbyss();
+    } else if (sub === 'bestiary') {
+      $('bestiary-list').innerHTML = ABYSS_SPECIES.map(sp => {
+        const kills = state.bestiary[sp.id] || 0;
+        const next = BESTIARY_MILESTONES.find(m => kills < m) || BESTIARY_MILESTONES[BESTIARY_MILESTONES.length - 1];
+        const tiers = BESTIARY_MILESTONES.filter(m => kills >= m).length;
+        const pct = Math.min(100, Math.floor((kills / next) * 100));
+        return `
+          <div class="target-card col">
+            <div class="row-between"><strong>${iconHTML(sp.iconKey, { size: 'sm', tone: 'soul' })} ${escapeHtml(sp.name)} (Rank ${tiers}/${BESTIARY_MILESTONES.length})</strong>
+              <span>${fmt(kills)} / ${fmt(next)}</span></div>
+            <div class="target-sub pos">${escapeHtml(sp.desc)}</div>
+            <div class="progress-track tight"><div class="progress-fill" style="width:${pct}%"></div></div>
+          </div>`;
+      }).join('');
+    } else {
+      const q = $('quests-list');
+      q.innerHTML = '';
+      state.quests.forEach((quest, idx) => {
+        const done = quest.progress >= quest.target;
+        const pct = Math.min(100, Math.floor((quest.progress / quest.target) * 100));
+        const row = document.createElement('div');
+        row.className = 'target-card col';
+        row.innerHTML = `
+          <div class="row-between">
+            <strong>${iconHTML(quest.iconKey || 'subtabs.quests', { size: 'sm', tone: 'gold' })} ${escapeHtml(quest.title)}</strong>
+            <span class="gold-text">+${fmt(quest.rewardGold)} ${gold()} +${fmt(quest.rewardXp)} XP</span>
+          </div>
+          <div class="target-sub">${escapeHtml(quest.desc)} (${fmt(Math.min(quest.progress, quest.target))}/${fmt(quest.target)})</div>
+          <div class="row-gap">
+            <div class="progress-track tight grow"><div class="progress-fill" style="width:${pct}%"></div></div>
+            <button class="btn btn-sm ${done ? 'btn-primary' : ''}" ${done ? '' : 'disabled'}>${done ? 'Coletar' : `${pct}%`}</button>
+          </div>`;
+        row.querySelector('button').addEventListener('click', () => this.cb.onClaimQuest(idx));
+        q.appendChild(row);
+      });
+    }
   },
 
-  renderDomainSection(callbacks) {
-    ['work', 'clan'].forEach(sub => {
-      document.getElementById(`subtab-d-${sub}`).classList.toggle('btn-primary', this.domainSubtab === sub);
-      document.getElementById(`panel-d-${sub}`).style.display = this.domainSubtab === sub ? 'block' : 'none';
-    });
-
+  renderBossInfo() {
+    const boss = this.game.currentBoss;
+    if (!boss) return;
     const state = StateManager.state;
-    this.updateWorkPanel(this._calcWorkFn);
+    $('ui-boss-info').innerHTML = `
+      <strong class="boss-name">${iconHTML(boss.iconKey || 'combat.boss', { size: 'sm', tone: 'gold', glow: true })} ${escapeHtml(boss.name)} (Nv ${boss.level})</strong>
+      <div class="target-sub">${escapeHtml(boss.title || '')} • Derrotados: ${state.bossesDefeated}</div>`;
+  },
 
-    const hContainer = document.getElementById('hideout-list');
-    hContainer.innerHTML = '';
-    document.getElementById('ui-passive-income').textContent = `Renda: +${SafeMath.formatNumber(Formulas.getPassiveGoldPerHour(state))} Ouro/h`;
+  updateBossButton() {
+    const state = StateManager.state;
+    const btn = $('btn-fight-boss');
+    if (!btn || !this.game.currentBoss) return;
+    const cost = GameConfig.curves.bossEnergyCost;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const cd = Math.max(0, (state.lastBossAttempt + GameConfig.curves.bossCooldownSec) - nowSec);
+    const key = cd > 0 ? `cd${Math.ceil(cd / 60)}` : 'ready';
+    btn.dataset.hard = cd > 0 ? '1' : '0';
+    if (btn.dataset.key !== key) {
+      btn.dataset.key = key;
+      btn.innerHTML = cd > 0
+        ? `${iconHTML('actions.lock', { size: 'sm', disabled: true })} Recarga (${Math.ceil(cd / 60)}m)`
+        : `${iconHTML('combat.boss', { size: 'sm', tone: 'gold' })} Desafiar Chefe (${cost} ${iconHTML('stats.energy', { size: 'xs', tone: 'energy' })})`;
+    }
+    if (cd > 0 && !btn.disabled) btn.disabled = true;
+  },
 
-    Object.values(GameConfig.hideoutBuildings).forEach(b => {
-      const lvl = state.hideout[b.id] || 0;
-      const isMax = lvl >= b.maxLevel;
-      const cost = Formulas.hideoutUpgradeCost(b.id, lvl, state);
-      const disabled = isMax || state.gold < cost;
-      const row = document.createElement('div');
-      row.className = 'hideout-row';
-      row.innerHTML = `
-        <div>
-          <strong style="font-size:0.86rem;">${iconHTML(b.iconKey, { size: 'sm', tone: 'amber', active: lvl > 0 })} ${b.name} <span style="color:var(--accent-secondary)">Nvl ${lvl}/${b.maxLevel}</span></strong>
-          <p style="font-size:0.72rem; color:var(--text-secondary);">${b.desc}</p>
-        </div>
-        <button class="btn btn-gold btn-sm" ${disabled ? 'disabled' : ''}>${isMax ? 'MÁX' : `${SafeMath.formatNumber(cost)} ${iconHTML('currency.gold', { size: 'xs', tone: 'gold', disabled })}`}</button>
-      `;
-      row.querySelector('button').addEventListener('click', () => callbacks?.onUpgradeHideout?.(b.id));
-      hContainer.appendChild(row);
-    });
+  renderAbyss() {
+    const state = StateManager.state;
+    const a = state.abyss;
+    const enemy = AbyssEngine.generateFloorEnemy(a.floor);
+    const zone = AbyssEngine.getZone(a.floor);
+    const cleared = WorldSystems.getClearedFloors(a);
+    const isFrontier = a.floor >= a.maxFloor;
+    $('ui-abyss-floor').textContent = `Andar ${a.floor} • Limite: ${a.maxFloor}`;
+    const zoneEl = $('ui-abyss-zone');
+    if (zoneEl) zoneEl.innerHTML = `<strong>${escapeHtml(zone.name)}</strong> <span class="moon-lore">${escapeHtml(zone.lore)}</span>`;
+    $('ui-abyss-enemy').innerHTML = `
+      <div class="abyss-enemy-name ${enemy.isBoss ? 'is-boss' : ''}">
+        ${iconHTML(enemy.iconKey, { size: 'sm', tone: enemy.isBoss ? 'gold' : 'soul', glow: Boolean(enemy.isBoss) })} ${escapeHtml(enemy.name)}
+      </div>
+      <div class="target-sub">FOR ${fmt(enemy.stats.strength)} | DEF ${fmt(enemy.stats.defense)} | VIT ${fmt(enemy.stats.vitality)}</div>
+      ${enemy.mechanic ? `<div class="mech-line">${iconHTML('combat.warning', { size: 'xs', tone: 'amber' })} ${escapeHtml(enemy.mechanic.name)}: ${escapeHtml(enemy.mechanic.desc)}</div>` : ''}
+      <div class="target-sub">${isFrontier ? 'Fronteira: vencer avança o Abismo.' : `Andar já superado — apenas farm (limpos: ${cleared}).`}</div>`;
+    const prev = $('btn-abyss-prev'), next = $('btn-abyss-next'), top = $('btn-abyss-top');
+    if (prev) prev.disabled = a.floor <= 1;
+    if (next) next.disabled = a.floor >= a.maxFloor;
+    if (top) top.disabled = a.floor >= a.maxFloor;
+    $('btn-fight-abyss').dataset.need = '1';
+    $('btn-fight-abyss').dataset.idle = '1';
+  },
 
-    const maxSlots = WorldSystems.getMaxClanSlots(state);
-    const recruitCost = WorldSystems.getRecruitCost(state.followers.length);
-    document.getElementById('ui-clan-slots').textContent = `${state.followers.length}/${maxSlots} Seguidores`;
-    const recBtn = document.getElementById('btn-recruit-follower');
-    const recDisabled = state.followers.length >= maxSlots || state.gold < recruitCost || Boolean(state.expedition);
-    recBtn.disabled = recDisabled;
-    recBtn.innerHTML = state.followers.length >= maxSlots
-      ? 'Clã Cheio'
-      : `Recrutar (${SafeMath.formatNumber(recruitCost)} ${iconHTML('currency.gold', { size: 'xs', tone: 'gold', disabled: recDisabled })})`;
-
-    const fList = document.getElementById('followers-list');
-    fList.innerHTML = '';
-    if (state.followers.length === 0) {
-      fList.innerHTML = `<p style="font-size:0.75rem; color:var(--text-muted);">Nenhum seguidor recrutado.</p>`;
-    } else {
-      state.followers.forEach(fol => {
-        const isSel = this.selectedSquad.has(fol.uid);
-        const pwr = WorldSystems.calculateFollowerPower(fol);
-        const classMeta = GameConfig.followerClasses[fol.classId];
-        const folIconKey = fol.iconKey || classMeta?.iconKey || 'domain.scout';
+  // ==========================================================================
+  // DOMÍNIO
+  // ==========================================================================
+  renderDomainSection() {
+    this._applySubtabs('work');
+    const state = StateManager.state;
+    if (this.subtab.work === 'work') {
+      this.updateWorkPanel(true);
+      $('ui-passive-income').textContent = `Renda: +${fmt(Formulas.getPassiveGoldPerHour(state))} Ouro/h`;
+      const h = $('hideout-list');
+      h.innerHTML = '';
+      Object.values(GameConfig.hideoutBuildings).forEach(b => {
+        const lvl = state.hideout[b.id] || 0;
+        const isMax = lvl >= b.maxLevel;
+        const cost = Formulas.hideoutUpgradeCost(b.id, lvl, state);
         const row = document.createElement('div');
-        row.className = 'target-card';
-        row.style.borderColor = isSel ? 'var(--accent-primary)' : 'var(--border-subtle)';
+        row.className = 'hideout-row';
         row.innerHTML = `
           <div>
-            <strong class="rarity-${fol.rarity}" style="font-size:0.84rem;">${iconHTML(folIconKey, { size: 'sm', active: isSel })} ${fol.name} (${fol.className})</strong>
-            <div style="font-size:0.7rem; color:var(--text-secondary);">Poder: ${pwr} • ${classMeta.bonusDesc}</div>
+            <strong>${iconHTML(b.iconKey, { size: 'sm', tone: 'amber', active: lvl > 0 })} ${escapeHtml(b.name)} <span class="accent">Nv ${lvl}/${b.maxLevel}</span></strong>
+            <p>${escapeHtml(b.desc)}</p>
           </div>
-          <button class="btn btn-sm ${isSel ? 'btn-primary' : ''}" ${state.expedition ? 'disabled' : ''}>
-            ${fol.onExpedition ? 'Em Missão' : (isSel ? `${iconHTML('actions.check', { size: 'xs' })} Esquadrão` : 'Escalar')}
-          </button>
-        `;
-        row.querySelector('button').addEventListener('click', () => {
-          if (this.selectedSquad.has(fol.uid)) this.selectedSquad.delete(fol.uid);
-          else if (this.selectedSquad.size < GameConfig.curves.maxSquadSize) this.selectedSquad.add(fol.uid);
-          else this.showToast('Máximo de 3 seguidores por esquadrão!');
-          this.renderDomainSection(callbacks);
-        });
-        fList.appendChild(row);
+          <button class="btn btn-gold btn-sm" data-need ${isMax ? 'data-hard="1"' : ''} data-need-gold="${cost}">${isMax ? 'MÁX' : `${fmt(cost)} ${gold()}`}</button>`;
+        row.querySelector('button').addEventListener('click', () => this.cb.onUpgradeHideout(b.id));
+        h.appendChild(row);
       });
+      return;
     }
 
-    const expSetup = document.getElementById('expedition-setup');
-    const expActive = document.getElementById('expedition-active');
-    if (state.expedition) {
-      expSetup.style.display = 'none';
-      expActive.style.display = 'block';
-      const reg = GameConfig.expeditionRegions.find(r => r.id === state.expedition.regionId);
-      const elapsed = Math.floor((Date.now() - state.expedition.startTime) / 1000);
-      const done = elapsed >= state.expedition.durationSec;
-      const pct = Math.min(100, Math.floor((elapsed / state.expedition.durationSec) * 100));
-      document.getElementById('ui-exp-status').innerHTML = `
-        <strong>${iconHTML(reg.iconKey, { size: 'sm', tone: 'amber' })} ${reg.name}</strong> — ${done ? '<span style="color:var(--success)">Concluída!</span>' : `${pct}%`}
-      `;
-      document.getElementById('ui-exp-progress').style.width = `${pct}%`;
-    } else {
-      expSetup.style.display = 'block';
-      expActive.style.display = 'none';
-      const regContainer = document.getElementById('expedition-regions');
-      regContainer.innerHTML = GameConfig.expeditionRegions.map(r => `
-        <button class="work-option-btn ${this.selectedExpRegion === r.id ? 'selected' : ''}" data-reg="${r.id}">
-          <strong>${iconHTML(r.iconKey, { size: 'sm', tone: 'amber', active: this.selectedExpRegion === r.id })} ${r.name}</strong>
-          <span>Poder Rec.: ${r.reqPower} • ${r.desc}</span>
-        </button>
-      `).join('');
-      regContainer.querySelectorAll('button').forEach(b => {
-        b.addEventListener('click', () => {
-          this.selectedExpRegion = b.dataset.reg;
-          this.renderDomainSection(callbacks);
-        });
+    // clã
+    const maxSlots = WorldSystems.getMaxClanSlots(state);
+    const recruitCost = WorldSystems.getRecruitCost(state.followers.length);
+    const full = state.followers.length >= maxSlots;
+    $('ui-clan-slots').textContent = `${state.followers.length}/${maxSlots} Seguidores`;
+    const rec = $('btn-recruit-follower');
+    rec.dataset.need = '1';
+    rec.dataset.needGold = String(recruitCost);
+    rec.dataset.hard = (full || state.expedition) ? '1' : '0';
+    rec.innerHTML = full ? 'Clã Cheio' : `Recrutar (${fmt(recruitCost)} ${gold()})`;
+
+    const now = Date.now();
+    const fl = $('followers-list');
+    fl.innerHTML = '';
+    if (state.followers.length === 0) fl.innerHTML = '<p class="muted">Nenhum seguidor recrutado.</p>';
+    state.followers.forEach(fol => {
+      const injured = WorldSystems.isFollowerInjured(fol, now);
+      const sel = this.selectedSquad.has(fol.uid);
+      if (injured && sel) this.selectedSquad.delete(fol.uid);
+      const cls = GameConfig.followerClasses[fol.classId];
+      const remMin = injured ? Math.ceil((fol.injuredUntil - now) / 60000) : 0;
+      const row = document.createElement('div');
+      row.className = 'target-card';
+      if (sel && !injured) row.style.borderColor = 'var(--accent-primary)';
+      row.innerHTML = `
+        <div>
+          <strong class="rarity-${escapeHtml(fol.rarity)}">${iconHTML(fol.iconKey || cls?.iconKey || 'domain.scout', { size: 'sm', active: sel })} ${escapeHtml(fol.name)} (${escapeHtml(fol.className)})
+            ${injured ? `<span class="injured-tag">ferido • ${remMin}min</span>` : ''}</strong>
+          <div class="target-sub">Poder: ${WorldSystems.calculateFollowerPower(fol)} • ${escapeHtml(cls?.bonusDesc || '')}</div>
+        </div>
+        <button class="btn btn-sm ${sel ? 'btn-primary' : ''}" ${(state.expedition || injured) ? 'disabled' : ''}>
+          ${fol.onExpedition ? 'Em Missão' : (injured ? 'Ferido' : (sel ? `${iconHTML('actions.check', { size: 'xs' })} Esquadrão` : 'Escalar'))}
+        </button>`;
+      row.querySelector('button').addEventListener('click', () => {
+        if (this.selectedSquad.has(fol.uid)) this.selectedSquad.delete(fol.uid);
+        else if (this.selectedSquad.size < GameConfig.curves.maxSquadSize) this.selectedSquad.add(fol.uid);
+        else this.showToast(`Máximo de ${GameConfig.curves.maxSquadSize} seguidores por esquadrão!`);
+        this.renderDomainSection();
+        this.applyNeeds();
       });
-
-      const squadFollowers = state.followers.filter(f => this.selectedSquad.has(f.uid));
-      const squadPower = WorldSystems.calculateSquadPower(squadFollowers);
-      document.getElementById('ui-squad-power').textContent = `Esquadrão: ${squadFollowers.length}/3 • Poder Total: ${squadPower}`;
-      document.getElementById('btn-start-expedition').disabled = squadFollowers.length === 0;
-    }
-  },
-
-  updateWorkPanel(calcWorkFn) {
-    if (!calcWorkFn) return;
-    const state = StateManager.state;
-    const rates = Formulas.getWorkHourlyRates(state);
-    document.getElementById('ui-work-rate').textContent = `+${SafeMath.formatNumber(rates.goldPerHour)} Ouro/h • +${SafeMath.formatNumber(rates.xpPerHour)} XP/h`;
-
-    const isWorking = state.activity.type === 'working';
-    document.getElementById('work-setup-panel').style.display = isWorking ? 'none' : 'block';
-    document.getElementById('work-active-panel').style.display = isWorking ? 'block' : 'none';
-    if (!isWorking) return;
-
-    const accrued = calcWorkFn(Date.now());
-    document.getElementById('ui-work-pending-gold').textContent = SafeMath.formatNumber(accrued.gold);
-    document.getElementById('ui-work-pending-xp').textContent = SafeMath.formatNumber(accrued.xp);
-    document.getElementById('ui-work-progress').style.width = `${accrued.progressPct}%`;
-
-    const fmt = (s) => [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60]
-      .map(v => String(v).padStart(2, '0')).join(':');
-
-    if (state.activity.durationSec > 0) {
-      const rem = Math.max(0, state.activity.durationSec - accrued.elapsedSec);
-      document.getElementById('ui-work-mode-label').innerHTML = accrued.isFinished
-        ? `${iconHTML('actions.check', { size: 'xs', tone: 'gold' })} Concluído!`
-        : `${iconHTML('moon.offline', { size: 'xs', tone: 'moon' })} Vigília`;
-      document.getElementById('ui-work-timer').textContent = accrued.isFinished ? 'Pronto' : fmt(rem);
-    } else {
-      document.getElementById('ui-work-mode-label').textContent = 'Contínuo (∞)';
-      document.getElementById('ui-work-timer').textContent = fmt(accrued.effectiveSec);
-    }
-  },
-
-  renderPrestigeSection(callbacks) {
-    ['awaken', 'challenges'].forEach(sub => {
-      document.getElementById(`subtab-p-${sub}`).classList.toggle('btn-primary', this.prestigeSubtab === sub);
-      document.getElementById(`panel-p-${sub}`).style.display = this.prestigeSubtab === sub ? 'block' : 'none';
+      fl.appendChild(row);
     });
 
+    if (state.expedition) {
+      $('expedition-setup').style.display = 'none';
+      $('expedition-active').style.display = 'block';
+      this.updateExpeditionPanel(Date.now());
+    } else {
+      $('expedition-setup').style.display = 'block';
+      $('expedition-active').style.display = 'none';
+      const rc = $('expedition-regions');
+      rc.innerHTML = GameConfig.expeditionRegions.map(r => `
+        <button class="work-option-btn ${this.selectedExpRegion === r.id ? 'selected' : ''}" data-reg="${escapeHtml(r.id)}">
+          <strong>${iconHTML(r.iconKey, { size: 'sm', tone: 'amber', active: this.selectedExpRegion === r.id })} ${escapeHtml(r.name)}</strong>
+          <span>Poder Rec.: ${r.reqPower} • ${escapeHtml(r.desc)}</span>
+        </button>`).join('');
+      rc.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+        this.selectedExpRegion = b.dataset.reg;
+        this.renderDomainSection();
+      }));
+      document.querySelectorAll('.exp-dur-btn').forEach(b => b.classList.toggle('selected', Number(b.dataset.hours) === this.selectedExpHours));
+      this.updateSquadInfo();
+    }
+  },
+
+  updateSquadInfo() {
+    const state = StateManager.state;
+    const squad = state.followers.filter(f => this.selectedSquad.has(f.uid));
+    const power = WorldSystems.calculateSquadPower(squad);
+    const region = GameConfig.expeditionRegions.find(r => r.id === this.selectedExpRegion);
+    const d = WorldSystems.getExpeditionDurations(this.selectedExpHours, squad);
+    const risky = region && squad.length > 0 && power < region.reqPower;
+    const el = $('ui-squad-power');
+    if (el) {
+      el.innerHTML = `Esquadrão: ${squad.length}/${GameConfig.curves.maxSquadSize} • Poder: ${power}${region ? ` / ${region.reqPower}` : ''}
+        ${squad.length ? ` • Duração: ${hms(d.durationSec)}` : ''}
+        ${risky ? '<div class="warn-line">Poder abaixo do recomendado: menos recompensa e risco de ferimentos.</div>' : ''}`;
+    }
+    const b = $('btn-start-expedition');
+    if (b) b.disabled = squad.length === 0;
+  },
+
+  updateExpeditionPanel(now) {
+    const exp = StateManager.state.expedition;
+    if (!exp) return;
+    const reg = GameConfig.expeditionRegions.find(r => r.id === exp.regionId);
+    const elapsed = Math.floor((now - exp.startTime) / 1000);
+    const done = elapsed >= exp.durationSec;
+    const pct = Math.min(100, Math.floor((elapsed / exp.durationSec) * 100));
+    const left = Math.max(0, exp.durationSec - elapsed);
+    const html = `<strong>${iconHTML(reg?.iconKey, { size: 'sm', tone: 'amber' })} ${escapeHtml(reg?.name || 'Expedição')}</strong> — ${done ? '<span class="pos">Concluída!</span>' : `${pct}% • ${hms(left)}`}`;
+    const st = $('ui-exp-status');
+    if (st && st.dataset.k !== html) { st.innerHTML = html; st.dataset.k = html; }
+    const bar = $('ui-exp-progress');
+    if (bar) bar.style.width = `${pct}%`;
+    const claim = $('btn-claim-expedition');
+    if (claim) claim.disabled = !done;
+  },
+
+  updateWorkPanel(force = false) {
+    const state = StateManager.state;
+    const rates = Formulas.getWorkHourlyRates(state);
+    const rate = `+${fmt(rates.goldPerHour)} Ouro/h • +${fmt(rates.xpPerHour)} XP/h`;
+    const rEl = $('ui-work-rate');
+    if (rEl.textContent !== rate) rEl.textContent = rate;
+
+    const working = state.activity.type === 'working';
+    const setup = $('work-setup-panel'), active = $('work-active-panel');
+    setup.style.display = working ? 'none' : 'block';
+    active.style.display = working ? 'block' : 'none';
+    if (!working) return;
+    void force;
+
+    const a = Formulas.calculateWorkAccrued(state, Date.now());
+    $('ui-work-pending-gold').textContent = fmt(a.gold);
+    $('ui-work-pending-xp').textContent = fmt(a.xp);
+    $('ui-work-progress').style.width = `${a.progressPct}%`;
+    const label = $('ui-work-mode-label');
+    if (state.activity.durationSec > 0) {
+      label.innerHTML = a.isFinished
+        ? `${iconHTML('actions.check', { size: 'xs', tone: 'gold' })} Concluído!`
+        : `${iconHTML('moon.offline', { size: 'xs', tone: 'moon' })} Vigília`;
+      $('ui-work-timer').textContent = a.isFinished ? 'Pronto' : hms(Math.max(0, state.activity.durationSec - a.elapsedSec));
+    } else {
+      label.textContent = a.isFinished ? 'Contínuo (limite de 24h atingido)' : 'Contínuo (∞)';
+      $('ui-work-timer').textContent = hms(a.effectiveSec);
+    }
+  },
+
+  // ==========================================================================
+  // DESPERTAR
+  // ==========================================================================
+  renderPrestigeSection() {
+    this._applySubtabs('prestige');
     const state = StateManager.state;
     const minLvl = GameConfig.prestige.minLevelRequired;
     const gain = Formulas.calculatePrestigeGain(state);
-
-    document.getElementById('ui-essence-count').textContent = SafeMath.formatNumber(state.prestige.essence);
-    document.getElementById('ui-awaken-count').textContent = state.prestige.count;
-
-    const awakenBtn = document.getElementById('btn-awaken');
+    $('ui-essence-count').textContent = fmt(state.prestige.essence);
+    $('ui-awaken-count').textContent = state.prestige.count;
+    const btn = $('btn-awaken');
     const locked = state.level < minLvl;
-    awakenBtn.disabled = locked;
-    awakenBtn.innerHTML = locked
+    btn.disabled = locked;
+    btn.innerHTML = locked
       ? `${iconHTML('actions.lock', { size: 'sm', disabled: true })} Requer Nível ${minLvl} (Atual: ${state.level})`
-      : `${iconHTML('nav.prestige', { size: 'sm', tone: 'soul', glow: true })} Despertar Normal (+${SafeMath.formatNumber(gain)} Essências)`;
+      : `${iconHTML('nav.prestige', { size: 'sm', tone: 'soul', glow: true })} Despertar (+${fmt(gain)} Essências)`;
 
-    const list = document.getElementById('prestige-upgrades-list');
+    const list = $('prestige-upgrades-list');
     list.innerHTML = '';
     Object.values(GameConfig.prestige.upgrades).forEach(u => {
       const lvl = state.prestige.upgrades[u.id] || 0;
       const isMax = lvl >= u.maxLevel;
       const cost = Formulas.prestigeUpgradeCost(u.id, lvl);
-      const disabled = isMax || state.prestige.essence < cost;
       const row = document.createElement('div');
       row.className = 'hideout-row';
       row.innerHTML = `
         <div>
-          <strong style="font-size:0.85rem;">${iconHTML(u.iconKey, { size: 'sm', tone: 'soul', active: lvl > 0 })} ${u.name} <span style="color:#c084fc;">Nvl ${lvl}/${u.maxLevel}</span></strong>
-          <p style="font-size:0.71rem; color:var(--text-secondary);">${u.desc}</p>
+          <strong>${iconHTML(u.iconKey, { size: 'sm', tone: 'soul', active: lvl > 0 })} ${escapeHtml(u.name)} <span class="soul-text">Nv ${lvl}/${u.maxLevel}</span></strong>
+          <p>${escapeHtml(u.desc)}</p>
         </div>
-        <button class="btn btn-sm" style="border-color:#a855f7; color:#d8b4fe;" ${disabled ? 'disabled' : ''}>
-          ${isMax ? 'MÁX' : `${cost} ${iconHTML('currency.essence', { size: 'xs', tone: 'soul', disabled })}`}
-        </button>
-      `;
-      row.querySelector('button').addEventListener('click', () => callbacks?.onBuyPrestigeUpgrade?.(u.id));
+        <button class="btn btn-sm btn-soul" data-need ${isMax ? 'data-hard="1"' : ''} data-need-essence="${cost}">${isMax ? 'MÁX' : `${cost} ${iconHTML('currency.essence', { size: 'xs', tone: 'soul' })}`}</button>`;
+      row.querySelector('button').addEventListener('click', () => this.cb.onBuyPrestigeUpgrade(u.id));
       list.appendChild(row);
     });
 
-    const cList = document.getElementById('challenges-list');
-    cList.innerHTML = '';
+    const cl = $('challenges-list');
+    cl.innerHTML = '';
+    const cleared = Formulas.getClearedFloors(state);
     Object.values(GameConfig.prestige.challenges).forEach(ch => {
-      const isCompleted = Boolean(state.challenges.completed[ch.id]);
-      const isActive = state.challenges.active === ch.id;
-      const goalMet = isActive && state.level >= ch.targetLevel && state.abyss.maxFloor >= ch.targetAbyss;
-
+      const completed = Boolean(state.challenges.completed[ch.id]);
+      const active = state.challenges.active === ch.id;
+      const goalMet = active && state.level >= ch.targetLevel && cleared >= ch.targetAbyss;
       const card = document.createElement('div');
-      card.className = 'target-card';
-      card.style.flexDirection = 'column';
-      card.style.alignItems = 'stretch';
+      card.className = 'target-card col';
       card.innerHTML = `
-        <div style="display:flex; justify-content:space-between;">
-          <strong style="font-size:0.86rem;">${iconHTML(ch.iconKey, { size: 'sm', tone: 'crimson' })} ${ch.name} ${isCompleted ? iconHTML('actions.check', { size: 'xs', tone: 'gold' }) : ''}</strong>
-          <span style="font-size:0.7rem; color:var(--accent-secondary);">${ch.goalDesc}</span>
+        <div class="row-between">
+          <strong>${iconHTML(ch.iconKey, { size: 'sm', tone: 'crimson' })} ${escapeHtml(ch.name)} ${completed ? iconHTML('actions.check', { size: 'xs', tone: 'gold' }) : ''}</strong>
+          <span class="accent small">${escapeHtml(ch.goalDesc)}</span>
         </div>
-        <div style="font-size:0.72rem; color:#fb7185; margin-top:2px;">Restrição: ${ch.restrictionDesc}</div>
-        <div style="font-size:0.72rem; color:var(--success); margin-bottom:6px;">Recompensa: ${ch.rewardDesc}</div>
-        <button class="btn btn-sm ${goalMet ? 'btn-primary' : ''}" ${isActive && !goalMet ? 'disabled' : ''}>
-          ${goalMet
-            ? `${iconHTML('combat.win', { size: 'xs', tone: 'gold' })} Concluir Desafio!`
-            : (isActive ? `${iconHTML('subtabs.challenges', { size: 'xs' })} Desafio em Andamento` : 'Iniciar Ciclo com este Desafio')}
-        </button>
-      `;
-      card.querySelector('button').addEventListener('click', () => {
-        if (goalMet) callbacks?.onCompleteChallenge?.();
-        else callbacks?.onStartChallenge?.(ch.id);
-      });
-      cList.appendChild(card);
+        <div class="warn-line">Restrição: ${escapeHtml(ch.restrictionDesc)}</div>
+        <div class="pos small">Recompensa: ${escapeHtml(ch.rewardDesc)}</div>
+        ${active ? `<div class="target-sub">Progresso: Nv ${state.level}/${ch.targetLevel} • Abismo ${cleared}/${ch.targetAbyss}</div>` : ''}
+        <button class="btn btn-sm ${goalMet ? 'btn-primary' : ''}" ${active && !goalMet ? 'disabled' : ''}>
+          ${goalMet ? `${iconHTML('combat.win', { size: 'xs', tone: 'gold' })} Concluir Desafio!` : (active ? 'Desafio em Andamento' : 'Iniciar Ciclo com este Desafio')}
+        </button>`;
+      card.querySelector('button').addEventListener('click', () => { goalMet ? this.cb.onCompleteChallenge() : this.cb.onStartChallenge(ch.id); });
+      cl.appendChild(card);
     });
   },
 
-  renderMarketSection(callbacks) {
-    ['shop', 'inventory', 'forge'].forEach(sub => {
-      document.getElementById(`subtab-m-${sub}`).classList.toggle('btn-primary', this.marketSubtab === sub);
-    });
-    document.getElementById('btn-refresh-shop').style.display = this.marketSubtab === 'shop' ? 'inline-flex' : 'none';
-
+  // ==========================================================================
+  // MERCADO / BOLSA / FORJA
+  // ==========================================================================
+  renderMarketSection() {
     const state = StateManager.state;
-    const list = document.getElementById('market-list');
+    const sub = this.subtab.market;
+    ['shop', 'inventory', 'forge'].forEach(s => $(`subtab-m-${s}`).classList.toggle('btn-primary', sub === s));
+    $('btn-refresh-shop').style.display = sub === 'shop' ? 'inline-flex' : 'none';
+    const list = $('market-list');
     list.innerHTML = '';
 
-    if (this.marketSubtab === 'shop') {
+    const cap = WorldSystems.getBagCapacity();
+    const bagLine = `<div class="bag-line ${state.inventory.length >= cap ? 'full' : ''}">${iconHTML('subtabs.inventory', { size: 'xs' })} Bolsa: <strong>${state.inventory.length}/${cap}</strong></div>`;
+
+    if (sub === 'shop') {
+      list.insertAdjacentHTML('beforeend', bagLine);
+      const refresh = $('btn-refresh-shop');
+      refresh.dataset.need = '1';
+      refresh.dataset.needGold = '25';
       state.shopStock.forEach((item, idx) => {
         const el = document.createElement('div');
         el.className = 'item-card';
-        const disabled = state.gold < item.price;
-        const itemIconKey = item.iconKey || (item.type === 'consumable' ? 'items.potionSmall' : `items.${item.slot}`);
-
         if (item.type === 'consumable') {
           el.innerHTML = `
-            <div>
-              <strong style="font-size:0.84rem;">${iconHTML(itemIconKey, { size: 'sm', tone: 'hp' })} ${item.name}</strong>
-              <p style="font-size:0.71rem; color:var(--text-secondary);">${item.desc}</p>
-            </div>
-            <button class="btn btn-gold btn-sm" ${disabled ? 'disabled' : ''}>${SafeMath.formatNumber(item.price)} ${iconHTML('currency.gold', { size: 'xs', tone: 'gold', disabled })}</button>
-          `;
+            <div class="grow"><strong>${iconHTML(itemIcon(item), { size: 'sm', tone: 'hp' })} ${escapeHtml(item.name)}</strong>
+              <p class="target-sub">${escapeHtml(item.desc)}</p></div>
+            <button class="btn btn-gold btn-sm" data-need data-need-gold="${item.price}">${fmt(item.price)} ${gold()}</button>`;
         } else {
-          const effStats = WorldSystems.getItemEffectiveStats(item);
-          const equipped = state.equipment[item.slot];
-          const cmpHtml = this.formatItemComparisonHTML(item, equipped);
-
           el.innerHTML = `
-            <div style="flex:1; padding-right:8px;">
-              <strong class="rarity-${item.rarity}" style="font-size:0.84rem;">${iconHTML(itemIconKey, { size: 'sm' })} ${item.name} [${SLOT_NAMES[item.slot]}]</strong>
-              <div style="font-size:0.71rem; color:var(--text-secondary);">${this.formatStatsInline(effStats)}</div>
-              ${cmpHtml}
-            </div>
-            <button class="btn btn-gold btn-sm" ${disabled ? 'disabled' : ''}>${SafeMath.formatNumber(item.price)} ${iconHTML('currency.gold', { size: 'xs', tone: 'gold', disabled })}</button>
-          `;
+            <div class="grow"><strong class="rarity-${escapeHtml(item.rarity)}">${iconHTML(itemIcon(item), { size: 'sm' })} ${escapeHtml(item.name)} [${SLOT_NAMES[item.slot]}]</strong>
+              <div class="target-sub">${this.formatStatsInline(WorldSystems.getItemEffectiveStats(item))}</div>
+              ${this.formatItemComparisonHTML(item, state.equipment[item.slot])}</div>
+            <button class="btn btn-gold btn-sm" data-need data-need-gold="${item.price}">${fmt(item.price)} ${gold()}</button>`;
         }
-        el.querySelector('button').addEventListener('click', () => callbacks?.onBuyItem?.(idx));
+        el.querySelector('button').addEventListener('click', () => this.cb.onBuyItem(idx));
         list.appendChild(el);
       });
 
-      const sellHeader = document.createElement('div');
-      sellHeader.style.cssText = 'margin-top:14px; padding-top:10px; border-top:1px solid var(--border-subtle); font-size:0.8rem; font-weight:700; display:flex; justify-content:space-between; align-items:center;';
-      sellHeader.innerHTML = `
-        <span>Vender Itens da Bolsa</span>
-        <span style="font-size:0.7rem; color:var(--text-secondary);">50% do valor original</span>
-      `;
-      list.appendChild(sellHeader);
-
-      if (state.inventory.length === 0) {
-        const emptySell = document.createElement('p');
-        emptySell.style.cssText = 'text-align:center; color:var(--text-muted); font-size:0.75rem; padding:8px 0;';
-        emptySell.textContent = 'Nenhum item na bolsa para vender.';
-        list.appendChild(emptySell);
-      } else {
-        state.inventory.forEach((item, idx) => {
-          list.appendChild(this.createSellableInventoryCard(item, idx, callbacks));
-        });
-      }
-    } else if (this.marketSubtab === 'inventory') {
-      if (state.inventory.length === 0) {
-        list.innerHTML = `<p style="text-align:center; color:var(--text-muted); font-size:0.78rem; padding:12px;">Inventário vazio.</p>`;
-        return;
-      }
-      state.inventory.forEach((item, idx) => {
+      const head = document.createElement('div');
+      head.className = 'sell-head';
+      head.innerHTML = '<span>Vender Itens da Bolsa</span><span class="small muted">50% do valor original</span>';
+      list.appendChild(head);
+      if (state.inventory.length === 0) list.insertAdjacentHTML('beforeend', '<p class="muted center">Nenhum item na bolsa para vender.</p>');
+      state.inventory.forEach(item => {
         const el = document.createElement('div');
         el.className = 'item-card';
-        const itemIconKey = item.iconKey || (item.type === 'consumable' ? 'items.potionSmall' : `items.${item.slot}`);
         const sellVal = WorldSystems.getItemSellValue(item);
+        el.innerHTML = `
+          <div class="grow"><strong class="${item.rarity ? `rarity-${escapeHtml(item.rarity)}` : ''}">${iconHTML(itemIcon(item), { size: 'sm' })} ${escapeHtml(item.name)}${item.upgradeLevel > 0 ? ` +${item.upgradeLevel}` : ''}</strong>
+            <div class="target-sub">${item.type === 'consumable' ? escapeHtml(item.desc || 'Consumível') : this.formatStatsInline(WorldSystems.getItemEffectiveStats(item))}</div></div>
+          <button class="btn btn-sm">Vender +${fmt(sellVal)} ${gold()}</button>`;
+        el.querySelector('button').addEventListener('click', () => this.cb.onSellItem(item.uid));
+        list.appendChild(el);
+      });
+    } else if (sub === 'inventory') {
+      list.insertAdjacentHTML('beforeend', bagLine);
+      if (state.inventory.length === 0) { list.insertAdjacentHTML('beforeend', '<p class="muted center">Inventário vazio.</p>'); return; }
+      const bulk = document.createElement('div');
+      bulk.className = 'btn-row bulk-row';
+      bulk.innerHTML = `
+        <button class="btn btn-sm" data-bulk="common">${iconHTML('actions.salvage', { size: 'xs' })} Sucatar Comuns</button>
+        <button class="btn btn-sm" data-bulk="uncommon">${iconHTML('actions.salvage', { size: 'xs' })} Comuns + Incomuns</button>`;
+      bulk.querySelectorAll('button').forEach(b => b.addEventListener('click', async () => {
+        const ok = await this.confirm({
+          title: 'Sucatar em massa?',
+          html: '<p>Equipamentos dessas raridades viram Sucata Arcana. Itens que seriam <strong>melhores</strong> que o equipado são preservados; runas encaixadas voltam à bolsa de runas.</p>',
+          okLabel: 'Sucatar', danger: true
+        });
+        if (ok) this.cb.onSalvageBulk(b.dataset.bulk);
+      }));
+      list.appendChild(bulk);
 
+      state.inventory.forEach(item => {
+        const el = document.createElement('div');
+        el.className = 'item-card';
+        const sellVal = WorldSystems.getItemSellValue(item);
         if (item.type === 'consumable') {
           el.innerHTML = `
-            <div style="flex:1; padding-right:8px;">
-              <strong style="font-size:0.84rem;">${iconHTML(itemIconKey, { size: 'sm', tone: 'hp' })} ${item.name}</strong>
-              <p style="font-size:0.71rem; color:var(--text-secondary);">${item.desc}</p>
-            </div>
-            <div style="display:flex; flex-direction:column; gap:4px;">
+            <div class="grow"><strong>${iconHTML(itemIcon(item), { size: 'sm', tone: 'hp' })} ${escapeHtml(item.name)}</strong>
+              <p class="target-sub">${escapeHtml(item.desc)}</p></div>
+            <div class="col-btns">
               <button class="btn btn-primary btn-sm" data-act="use">Usar</button>
-              <button class="btn btn-sm" data-act="sell">Vender +${SafeMath.formatNumber(sellVal)} ${iconHTML('currency.gold', { size: 'xs', tone: 'gold' })}</button>
-            </div>
-          `;
-          el.querySelector('[data-act="use"]').addEventListener('click', () => callbacks?.onUseConsumable?.(idx));
-          el.querySelector('[data-act="sell"]').addEventListener('click', () => callbacks?.onSellItem?.(idx));
+              <button class="btn btn-sm" data-act="sell">Vender +${fmt(sellVal)} ${gold()}</button>
+            </div>`;
+          el.querySelector('[data-act="use"]').addEventListener('click', () => this.cb.onUseConsumable(item.uid));
         } else {
-          const scrapVal = WorldSystems.getSalvageValue(item);
-          const upgTag = item.upgradeLevel > 0 ? ` +${item.upgradeLevel}` : '';
-          const effStats = WorldSystems.getItemEffectiveStats(item);
-          const equipped = state.equipment[item.slot];
-          const cmpHtml = this.formatItemComparisonHTML(item, equipped);
-
+          const scrap = WorldSystems.getSalvageValue(item);
           el.innerHTML = `
-            <div style="flex:1; padding-right:8px;">
-              <strong class="rarity-${item.rarity}" style="font-size:0.84rem;">${iconHTML(itemIconKey, { size: 'sm' })} ${item.name}${upgTag} [${SLOT_NAMES[item.slot]}]</strong>
-              <div style="font-size:0.71rem; color:var(--text-secondary);">${this.formatStatsInline(effStats)}</div>
-              ${cmpHtml}
-            </div>
-            <div style="display:flex; flex-direction:column; gap:4px;">
+            <div class="grow"><strong class="rarity-${escapeHtml(item.rarity)}">${iconHTML(itemIcon(item), { size: 'sm' })} ${escapeHtml(item.name)}${item.upgradeLevel > 0 ? ` +${item.upgradeLevel}` : ''} [${SLOT_NAMES[item.slot]}]</strong>
+              <div class="target-sub">${this.formatStatsInline(WorldSystems.getItemEffectiveStats(item))}</div>
+              ${this.formatItemComparisonHTML(item, state.equipment[item.slot])}</div>
+            <div class="col-btns">
               <button class="btn btn-primary btn-sm" data-act="equip">Equipar</button>
-              <button class="btn btn-sm" data-act="sell">Vender +${SafeMath.formatNumber(sellVal)} ${iconHTML('currency.gold', { size: 'xs', tone: 'gold' })}</button>
-              <button class="btn btn-sm" data-act="salvage">${iconHTML('actions.salvage', { size: 'xs' })} +${scrapVal} ${iconHTML('currency.scrap', { size: 'xs', tone: 'amber' })}</button>
-            </div>
-          `;
-          el.querySelector('[data-act="equip"]').addEventListener('click', () => callbacks?.onEquipItem?.(idx));
-          el.querySelector('[data-act="sell"]').addEventListener('click', () => callbacks?.onSellItem?.(idx));
-          el.querySelector('[data-act="salvage"]').addEventListener('click', () => callbacks?.onSalvageItem?.(idx));
+              <button class="btn btn-sm" data-act="sell">Vender +${fmt(sellVal)} ${gold()}</button>
+              <button class="btn btn-sm" data-act="salvage">${iconHTML('actions.salvage', { size: 'xs' })} +${scrap} ${iconHTML('currency.scrap', { size: 'xs', tone: 'amber' })}</button>
+            </div>`;
+          el.querySelector('[data-act="equip"]').addEventListener('click', () => this.cb.onEquipItem(item.uid));
+          el.querySelector('[data-act="salvage"]').addEventListener('click', () => this.cb.onSalvageItem(item.uid));
         }
+        el.querySelector('[data-act="sell"]').addEventListener('click', () => this.cb.onSellItem(item.uid));
         list.appendChild(el);
       });
     } else {
-      list.innerHTML = `
-        <div style="background:var(--bg-elevated); padding:8px 10px; border-radius:8px; margin-bottom:10px; display:flex; justify-content:space-between; font-size:0.8rem;">
-          <span>${iconHTML('currency.scrap', { size: 'sm', tone: 'amber' })} Sucata Arcana: <strong>${SafeMath.formatNumber(state.materials.scrap)}</strong></span>
-          <span>${iconHTML('currency.lunarShard', { size: 'sm', tone: 'soul' })} Frag. Lunares: <strong>${SafeMath.formatNumber(state.materials.lunarShards)}</strong></span>
-        </div>
-      `;
+      this.renderForge(list);
+    }
+  },
 
-      ['weapon', 'armor', 'relic'].forEach(slot => {
-        const item = state.equipment[slot];
-        const card = document.createElement('div');
-        card.className = 'target-card';
-        card.style.flexDirection = 'column';
-        card.style.alignItems = 'stretch';
+  renderForge(list) {
+    const state = StateManager.state;
+    list.insertAdjacentHTML('beforeend', `
+      <div class="forge-res">
+        <span>${iconHTML('currency.scrap', { size: 'sm', tone: 'amber' })} Sucata: <strong>${fmt(state.materials.scrap)}</strong></span>
+        <span>${iconHTML('currency.lunarShard', { size: 'sm', tone: 'soul' })} Frag. Lunares: <strong>${fmt(state.materials.lunarShards)}</strong></span>
+      </div>`);
 
-        if (!item) {
-          card.innerHTML = `<div style="font-size:0.78rem; color:var(--text-muted);">${SLOT_NAMES[slot]}: Nenhum item equipado</div>`;
-          list.appendChild(card);
-          return;
-        }
-
-        const upgCost = WorldSystems.getForgeUpgradeCost(item, state);
-        const maxUpg = item.upgradeLevel >= GameConfig.curves.maxUpgradeLevel;
-        const maxRuneSlots = WorldSystems.getItemRuneSlots(item, state);
-        const equippedRunes = item.runes || [];
-        const itemIconKey = item.iconKey || `items.${slot}`;
-        const upgDisabled = maxUpg || state.materials.scrap < upgCost.scrap || state.gold < upgCost.gold;
-
-        const runesHtml = Array.from({ length: maxRuneSlots }).map((_, rIdx) => {
-          const rId = equippedRunes[rIdx];
-          if (rId) {
-            const rMeta = GameConfig.runeCatalog.find(r => r.id === rId);
-            return `<button class="btn btn-sm" data-rem-rune="${rIdx}" style="border-color:#c084fc;">${iconHTML(rMeta.iconKey, { size: 'xs', tone: 'soul' })} ${rMeta.name} (✕)</button>`;
-          }
-          return `<button class="btn btn-sm" data-add-rune="${rIdx}" ${state.runes.length === 0 ? 'disabled' : ''}>+ Encaixar Runa</button>`;
-        }).join(' ');
-
-        card.innerHTML = `
-          <div style="display:flex; justify-content:space-between; align-items:center;">
-            <strong class="rarity-${item.rarity}" style="font-size:0.85rem;">${iconHTML(itemIconKey, { size: 'sm' })} ${item.name} (+${item.upgradeLevel})</strong>
-            <button class="btn btn-gold btn-sm" data-upg="1" ${upgDisabled ? 'disabled' : ''}>
-              ${maxUpg ? 'MÁX' : `${iconHTML('nav.market', { size: 'xs', disabled: upgDisabled })} +1 (${upgCost.scrap}${iconHTML('currency.scrap', { size: 'xs', tone: 'amber', disabled: upgDisabled })} / ${SafeMath.formatNumber(upgCost.gold)}${iconHTML('currency.gold', { size: 'xs', tone: 'gold', disabled: upgDisabled })})`}
-            </button>
-          </div>
-          <div style="font-size:0.71rem; color:var(--text-secondary); margin:4px 0;">
-            Slots de Runa (${equippedRunes.length}/${maxRuneSlots}): ${maxRuneSlots === 0 ? 'Item Comum/Incomum não aceita runas' : ''}
-          </div>
-          <div style="display:flex; flex-wrap:wrap; gap:4px;">${runesHtml}</div>
-        `;
-
-        card.querySelector('[data-upg]').addEventListener('click', () => callbacks?.onForgeUpgrade?.(slot));
-        card.querySelectorAll('[data-add-rune]').forEach(btn => {
-          btn.addEventListener('click', () => callbacks?.onSocketRune?.(slot));
-        });
-        card.querySelectorAll('[data-rem-rune]').forEach(btn => {
-          btn.addEventListener('click', () => callbacks?.onUnsocketRune?.(slot, Number(btn.dataset.remRune)));
-        });
-
+    ['weapon', 'armor', 'relic'].forEach(slot => {
+      const item = state.equipment[slot];
+      const card = document.createElement('div');
+      card.className = 'target-card col';
+      if (!item) {
+        card.innerHTML = `<div class="muted">${SLOT_NAMES[slot]}: Nenhum item equipado</div>`;
         list.appendChild(card);
-      });
+        return;
+      }
+      const upg = WorldSystems.getForgeUpgradeCost(item, state);
+      const maxUpg = item.upgradeLevel >= GameConfig.curves.maxUpgradeLevel;
+      const temperCost = WorldSystems.getTemperCost(item);
+      const maxTemper = GameConfig.curves.temperCosts.length;
+      const slots = WorldSystems.getItemRuneSlots(item, state);
+      const runes = item.runes || [];
+      const runeBtns = Array.from({ length: slots }).map((_, i) => {
+        const id = runes[i];
+        if (id) {
+          const m = GameConfig.runeCatalog.find(r => r.id === id);
+          return `<button class="btn btn-sm rune-on" data-rem="${i}">${iconHTML(m?.iconKey, { size: 'xs', tone: 'soul' })} ${escapeHtml(m?.name || id)} ✕</button>`;
+        }
+        return `<button class="btn btn-sm" data-add="1" ${state.runes.length === 0 ? 'disabled' : ''}>+ Encaixar Runa</button>`;
+      }).join('');
 
-      const runeBox = document.createElement('div');
-      runeBox.style.marginTop = '10px';
-      runeBox.innerHTML = `<div style="font-size:0.8rem; font-weight:700; margin-bottom:6px;">Runas na Bolsa (${state.runes.length}):</div>` +
-        (state.runes.length === 0
-          ? `<div style="font-size:0.73rem; color:var(--text-muted);">Envie esquadrões em Expedições para obter Runas.</div>`
-          : state.runes.map(r => `<div style="font-size:0.74rem; padding:4px 0; border-bottom:1px dashed rgba(255,255,255,0.06);">${iconHTML(r.iconKey || 'subtabs.abyss', { size: 'xs', tone: 'soul' })} <strong>${r.name}</strong>: ${r.desc}</div>`).join('')
-        );
-      list.appendChild(runeBox);
-    }
-  },
+      card.innerHTML = `
+        <div class="row-between">
+          <strong class="rarity-${escapeHtml(item.rarity)}">${iconHTML(itemIcon(item), { size: 'sm' })} ${escapeHtml(item.name)} (+${item.upgradeLevel || 0}${item.temper ? ` ☾${item.temper}` : ''})</strong>
+          <button class="btn btn-gold btn-sm" data-upg="1" data-need ${maxUpg ? 'data-hard="1"' : ''} data-need-scrap="${upg.scrap}" data-need-gold="${upg.gold}">
+            ${maxUpg ? 'MÁX' : `+1 (${upg.scrap}${iconHTML('currency.scrap', { size: 'xs', tone: 'amber' })} / ${fmt(upg.gold)}${gold()})`}
+          </button>
+        </div>
+        <div class="target-sub">${this.formatStatsInline(WorldSystems.getItemEffectiveStats(item))}</div>
+        <div class="row-between temper-row">
+          <span class="small">Têmpera Lunar ${item.temper || 0}/${maxTemper} <span class="muted">(+${Math.round(GameConfig.curves.temperStatPerLevel * 100)}% por nível)</span></span>
+          <button class="btn btn-sm btn-soul" data-temper="1" data-need ${temperCost === null ? 'data-hard="1"' : ''} ${temperCost !== null ? `data-need-shards="${temperCost}"` : ''}>
+            ${temperCost === null ? 'MÁX' : `Temperar (${temperCost} ${iconHTML('currency.lunarShard', { size: 'xs', tone: 'soul' })})`}
+          </button>
+        </div>
+        <div class="target-sub">Soquetes de Runa (${runes.length}/${slots})${slots === 0 ? ' — itens Comuns/Incomuns não aceitam runas' : ''}</div>
+        <div class="rune-row">${runeBtns}</div>`;
 
-  createSellableInventoryCard(item, idx, callbacks) {
-    const el = document.createElement('div');
-    el.className = 'item-card';
-    const itemIconKey = item.iconKey || (item.type === 'consumable' ? 'items.potionSmall' : `items.${item.slot}`);
-    const sellVal = WorldSystems.getItemSellValue(item);
-    const upgTag = item.upgradeLevel > 0 ? ` +${item.upgradeLevel}` : '';
-    const subInfo = item.type === 'consumable'
-      ? (item.desc || 'Consumível')
-      : this.formatStatsInline(WorldSystems.getItemEffectiveStats(item));
-
-    el.innerHTML = `
-      <div style="flex:1; padding-right:8px;">
-        <strong class="${item.rarity ? `rarity-${item.rarity}` : ''}" style="font-size:0.82rem;">${iconHTML(itemIconKey, { size: 'sm' })} ${item.name}${upgTag}</strong>
-        <div style="font-size:0.7rem; color:var(--text-secondary);">${subInfo}</div>
-      </div>
-      <button class="btn btn-sm" data-sell="1">Vender +${SafeMath.formatNumber(sellVal)} ${iconHTML('currency.gold', { size: 'xs', tone: 'gold' })}</button>
-    `;
-    el.querySelector('[data-sell]').addEventListener('click', () => callbacks?.onSellItem?.(idx));
-    return el;
-  },
-
-  formatItemComparisonHTML(candidateItem, equippedItem) {
-    if (!candidateItem || candidateItem.type === 'consumable') return '';
-    const cmp = WorldSystems.compareItemWithEquipped(candidateItem, equippedItem);
-
-    if (!cmp.hasEquipped) {
-      return `<div style="font-size:0.69rem; color:var(--success); margin-top:3px;">vs ${SLOT_NAMES[candidateItem.slot]} vazio: <strong>Ganho total (+${SafeMath.formatNumber(cmp.totalScoreDelta)})</strong></div>`;
-    }
-
-    const parts = Object.entries(cmp.deltas)
-      .filter(([, diff]) => diff !== 0)
-      .map(([statKey, diff]) => {
-        const sign = diff > 0 ? '+' : '';
-        const color = diff > 0 ? 'var(--success)' : 'var(--danger)';
-        return `<span style="color:${color}; font-weight:700;">${sign}${SafeMath.formatNumber(diff)} ${STAT_SHORT[statKey]}</span>`;
-      });
-
-    const verdict = cmp.totalScoreDelta > 0
-      ? `<span style="color:var(--success);">Compensa trocar (+${SafeMath.formatNumber(cmp.totalScoreDelta)})</span>`
-      : (cmp.totalScoreDelta < 0
-        ? `<span style="color:var(--danger);">Perda geral (${SafeMath.formatNumber(cmp.totalScoreDelta)})</span>`
-        : `<span style="color:var(--text-muted);">Equivalente (=)</span>`);
-
-    const deltaText = parts.length > 0 ? parts.join(' • ') : '<span style="color:var(--text-muted);">Sem mudança nos atributos</span>';
-    return `<div style="font-size:0.69rem; margin-top:3px;">vs <em>${equippedItem.name}</em>: ${deltaText} — ${verdict}</div>`;
-  },
-
-  renderSettingsSection(callbacks) {
-    ['stats', 'backup'].forEach(sub => {
-      document.getElementById(`subtab-s-${sub}`).classList.toggle('btn-primary', this.settingsSubtab === sub);
-      document.getElementById(`panel-s-${sub}`).style.display = this.settingsSubtab === sub ? 'block' : 'none';
+      card.querySelector('[data-upg]').addEventListener('click', () => this.cb.onForgeUpgrade(slot));
+      card.querySelector('[data-temper]').addEventListener('click', () => this.cb.onTemperItem(slot));
+      card.querySelectorAll('[data-add]').forEach(b => b.addEventListener('click', () => this.pickRune(slot)));
+      card.querySelectorAll('[data-rem]').forEach(b => b.addEventListener('click', () => this.cb.onUnsocketRune(slot, Number(b.dataset.rem))));
+      list.appendChild(card);
     });
 
-    // Atualiza UI do Cloud Sync (Supabase)
-    const statusBadge = document.getElementById('ui-cloud-status');
-    const loggedOutBox = document.getElementById('cloud-auth-logged-out');
-    const loggedInBox = document.getElementById('cloud-auth-logged-in');
-    if (statusBadge && loggedOutBox && loggedInBox) {
-      if (!CloudSync.isAvailable()) {
-        statusBadge.textContent = 'Não configurado';
-        statusBadge.style.color = 'var(--text-muted)';
-      } else if (CloudSync.user) {
-        statusBadge.textContent = 'Conectado';
-        statusBadge.style.color = 'var(--success)';
-        loggedOutBox.style.display = 'none';
-        loggedInBox.style.display = 'block';
-        document.getElementById('ui-cloud-user-email').textContent = CloudSync.user.email || 'Jogador';
-        document.getElementById('ui-cloud-last-sync').textContent = StateManager.lastCloudSyncAt
-          ? new Date(StateManager.lastCloudSyncAt).toLocaleTimeString('pt-BR')
-          : 'Sincronizado';
-      } else {
-        statusBadge.textContent = 'Desconectado';
-        statusBadge.style.color = 'var(--accent-secondary)';
-        loggedOutBox.style.display = 'block';
-        loggedInBox.style.display = 'none';
-      }
-    }
+    const box = document.createElement('div');
+    box.className = 'rune-box';
+    box.innerHTML = `<div class="sell-head"><span>Runas na Bolsa (${state.runes.length})</span></div>` +
+      (state.runes.length === 0
+        ? '<div class="muted small">Envie esquadrões em Expedições para obter Runas.</div>'
+        : state.runes.map(r => `<div class="rune-line">${iconHTML(r.iconKey || 'subtabs.abyss', { size: 'xs', tone: 'soul' })} <strong>${escapeHtml(r.name)}</strong>: ${escapeHtml(r.desc)}</div>`).join(''));
+    list.appendChild(box);
+  },
 
+  async pickRune(slot) {
     const state = StateManager.state;
-    const lt = state.lifetime;
-    const achMult = Formulas.getAchievementMultiplier(lt);
+    if (state.runes.length === 0) return;
+    const buttons = state.runes.map(r => ({ label: `${r.name} — ${r.desc}`, value: r.uid }));
+    buttons.push({ label: 'Cancelar', value: null });
+    const uid = await this.dialog({ title: 'Escolha a runa', html: '<p>Qual runa deseja encaixar?</p>', buttons, dismissValue: null });
+    if (uid) this.cb.onSocketRune(slot, uid);
+  },
 
-    document.getElementById('lifetime-stats-grid').innerHTML = `
-      <div>Abates Totais: <strong>${SafeMath.formatNumber(lt.totalKills)}</strong></div>
-      <div>Ouro Vitalício: <strong>${SafeMath.formatNumber(lt.totalGoldEarned)}</strong></div>
-      <div>Maior Abismo: <strong>Andar ${lt.maxAbyssFloor}</strong></div>
-      <div>Expedições: <strong>${lt.expeditionsCompleted}</strong></div>
-      <div>Críticos Totais: <strong>${SafeMath.formatNumber(lt.critsLanded)}</strong></div>
-      <div>Bônus Conquistas: <strong style="color:var(--success)">+${((achMult - 1) * 100).toFixed(0)}%</strong></div>
-    `;
-
-    document.getElementById('achievements-list').innerHTML = GameConfig.achievements.map(ach => {
-      const val = lt[ach.statKey] || 0;
-      const tier = ach.tiers.filter(t => val >= t).length;
-      const next = ach.tiers[tier] || ach.tiers[ach.tiers.length - 1];
-      return `
-        <div style="display:flex; justify-content:space-between; font-size:0.76rem; padding:5px 0; border-bottom:1px dashed rgba(255,255,255,0.06);">
-          <span>${iconHTML(ach.iconKey, { size: 'xs', tone: tier > 0 ? 'gold' : 'muted', active: tier > 0 })} <strong>${ach.name}</strong> (Tier ${tier}/4)</span>
-          <span style="color:var(--text-secondary)">${SafeMath.formatNumber(val)} / ${SafeMath.formatNumber(next)}</span>
-        </div>
-      `;
-    }).join('');
+  formatItemComparisonHTML(candidate, equipped) {
+    if (!candidate || candidate.type === 'consumable') return '';
+    const cmp = WorldSystems.compareItemWithEquipped(candidate, equipped);
+    if (!cmp.hasEquipped) {
+      return `<div class="cmp">vs ${SLOT_NAMES[candidate.slot]} vazio: <strong class="pos">Ganho total (+${fmt(cmp.totalScoreDelta)})</strong></div>`;
+    }
+    const parts = Object.entries(cmp.deltas).filter(([, d]) => d !== 0).map(([k, d]) =>
+      `<span class="${d > 0 ? 'pos' : 'neg'} b">${d > 0 ? '+' : ''}${fmt(d)} ${STAT_SHORT[k]}</span>`);
+    const verdict = cmp.totalScoreDelta > 0 ? `<span class="pos">Compensa trocar (+${fmt(cmp.totalScoreDelta)})</span>`
+      : (cmp.totalScoreDelta < 0 ? `<span class="neg">Perda geral (${fmt(cmp.totalScoreDelta)})</span>` : '<span class="muted">Equivalente (=)</span>');
+    return `<div class="cmp">vs <em>${escapeHtml(equipped.name)}</em>: ${parts.length ? parts.join(' • ') : '<span class="muted">Sem mudança</span>'} — ${verdict}</div>`;
   },
 
   formatStatsInline(stats) {
-    const labels = { strength: 'FOR', defense: 'DEF', agility: 'AGI', vitality: 'VIT' };
-    return Object.entries(stats || {})
-      .filter(([, v]) => v > 0)
-      .map(([k, v]) => `+${SafeMath.formatNumber(v)} ${labels[k]}`)
-      .join(' • ');
+    return Object.entries(stats || {}).filter(([, v]) => v > 0).map(([k, v]) => `+${fmt(v)} ${STAT_SHORT[k]}`).join(' • ');
   },
 
+  // ==========================================================================
+  // PERFIL: ESTATÍSTICAS, CONQUISTAS, NUVEM
+  // ==========================================================================
+  renderSettingsSection() {
+    this._applySubtabs('settings');
+    const state = StateManager.state;
+    if (this.subtab.settings === 'backup') { this.updateCloudCard(); return; }
+
+    const lt = state.lifetime;
+    const mult = Formulas.getAchievementMultiplier(lt);
+    const title = Narrative.getTitle(lt);
+    $('lifetime-stats-grid').innerHTML = `
+      ${title ? `<div class="span2 title-line">Título: <strong>${escapeHtml(title)}</strong></div>` : ''}
+      <div>Abates Totais: <strong>${fmt(lt.totalKills)}</strong></div>
+      <div>Ouro Vitalício: <strong>${fmt(lt.totalGoldEarned)}</strong></div>
+      <div>Maior Abismo: <strong>Andar ${Formulas.getClearedFloors(state) > 0 ? Formulas.getClearedFloors(state) : 0}</strong></div>
+      <div>Expedições: <strong>${lt.expeditionsCompleted}</strong></div>
+      <div>Críticos Totais: <strong>${fmt(lt.critsLanded)}</strong></div>
+      <div>Bônus Conquistas: <strong class="pos">+${((mult - 1) * 100).toFixed(0)}%</strong></div>`;
+
+    $('achievements-list').innerHTML = GameConfig.achievements.map(ach => {
+      const val = lt[ach.statKey] || 0;
+      const tier = ach.tiers.filter(t => val >= t).length;
+      const next = ach.tiers[tier] || ach.tiers[ach.tiers.length - 1];
+      const t = Narrative.getAchievementTitle(ach.id, tier);
+      return `
+        <div class="ach-row">
+          <span>${iconHTML(ach.iconKey, { size: 'xs', tone: tier > 0 ? 'gold' : 'muted', active: tier > 0 })} <strong>${escapeHtml(ach.name)}</strong> (Tier ${tier}/${ach.tiers.length})${t ? ` <em class="muted">«${escapeHtml(t)}»</em>` : ''}</span>
+          <span class="muted">${fmt(val)} / ${fmt(next)}</span>
+        </div>`;
+    }).join('');
+  },
+
+  updateCloudCard() {
+    const badge = $('ui-cloud-status');
+    const out = $('cloud-auth-logged-out'), inn = $('cloud-auth-logged-in');
+    const note = $('ui-cloud-note'), resume = $('btn-cloud-resume');
+    if (!badge) return;
+    const set = (txt, color) => { badge.textContent = txt; badge.style.color = color; };
+    const status = CloudSync.status;
+    const user = CloudSync.user;
+
+    if (!CloudSync.isAvailable() || status === 'unavailable') {
+      set('Indisponível (modo offline)', 'var(--text-muted)');
+      out.style.display = 'none'; inn.style.display = 'none';
+      if (note) note.textContent = 'Não foi possível carregar o serviço de nuvem agora. O jogo segue normalmente e salva no aparelho; tente recarregar com internet.';
+      if (resume) resume.style.display = 'none';
+      return;
+    }
+    if (status === 'loading' || status === 'idle') {
+      set('Conectando…', 'var(--text-secondary)');
+      out.style.display = user ? 'none' : 'block'; inn.style.display = user ? 'block' : 'none';
+      return;
+    }
+    if (user) {
+      const paused = StateManager.cloudPaused;
+      const err = StateManager.cloudError;
+      set(paused ? 'Pausado' : (err ? 'Erro de envio' : 'Conectado'), paused ? 'var(--accent-secondary)' : (err ? 'var(--danger)' : 'var(--success)'));
+      out.style.display = 'none'; inn.style.display = 'block';
+      $('ui-cloud-user-email').textContent = user.email || 'Jogador';
+      $('ui-cloud-last-sync').textContent = StateManager.lastCloudSyncAt
+        ? new Date(StateManager.lastCloudSyncAt).toLocaleString('pt-BR') : 'Ainda não sincronizado nesta sessão';
+      if (note) note.textContent = paused
+        ? 'Sincronização automática pausada: existe um conflito entre este aparelho e a nuvem. Nada foi sobrescrito.'
+        : (err ? `Último envio falhou (${err}). Tentaremos de novo.` : (StateManager.cloudDirty ? 'Alterações aguardando envio…' : 'Tudo sincronizado.'));
+      if (resume) resume.style.display = paused ? 'block' : 'none';
+    } else {
+      set('Desconectado', 'var(--accent-secondary)');
+      out.style.display = 'block'; inn.style.display = 'none';
+      if (note) note.textContent = 'Entre para guardar o herói na nuvem e jogar em outros aparelhos.';
+      if (resume) resume.style.display = 'none';
+    }
+  },
+
+  // ==========================================================================
+  // COMBATE ANIMADO
+  // ==========================================================================
+  isCombatBusy() { return Boolean(this._combat); },
+
   renderCombatLog(entries) {
-    const box = document.getElementById('combat-log');
-    box.innerHTML = entries.map(line => `<div class="log-entry">${line}</div>`).join('');
+    const box = $('combat-log');
+    box.innerHTML = entries.map(l => `<div class="log-entry">${l}</div>`).join('');
     box.scrollTop = box.scrollHeight;
   },
 
-  showOfflineModal(html) {
-    document.getElementById('offline-modal-text').innerHTML = html;
-    document.getElementById('offline-modal').classList.remove('hidden');
+  showCombatFrames(frames) {
+    const hud = $('combat-hud');
+    hud?.classList.add('hidden');
+    this.renderCombatLog(frames.map(f => f.html));
   },
 
-  showToast(msg) {
-    const toast = document.getElementById('toast');
-    toast.textContent = msg;
-    toast.classList.add('show');
-    clearTimeout(this._toastTimer);
-    this._toastTimer = setTimeout(() => toast.classList.remove('show'), 2600);
+  _setHud(meta, pHp, eHp) {
+    const pct = (v, m) => `${Math.max(0, Math.min(100, (v / Math.max(1, m)) * 100))}%`;
+    $('hud-p-fill').style.width = pct(pHp, meta.playerMaxHp);
+    $('hud-e-fill').style.width = pct(eHp, meta.enemyMaxHp);
+    $('hud-p-hp').textContent = `${fmt(Math.max(0, pHp))}/${fmt(meta.playerMaxHp)}`;
+    $('hud-e-hp').textContent = `${fmt(Math.max(0, eHp))}/${fmt(meta.enemyMaxHp)}`;
+  },
+
+  presentBattle(res, meta, onDone) {
+    const frames = res.frames || [];
+    const animate = FX.settings.animateCombat && frames.length > 0;
+    const hud = $('combat-hud');
+    const logBox = $('combat-log');
+    const skip = $('btn-skip-combat');
+    $('hud-p-name').textContent = meta.playerName;
+    $('hud-e-name').textContent = meta.enemyName;
+    $('hud-e-name').classList.toggle('boss', Boolean(meta.isBoss));
+    hud.classList.remove('hidden');
+    logBox.innerHTML = '';
+    this._setHud(meta, meta.playerMaxHp, meta.enemyMaxHp);
+
+    const finish = () => {
+      if (!this._combat) return;
+      clearTimeout(this._combat.timer);
+      this._combat = null;
+      skip.classList.add('hidden');
+      const last = frames[frames.length - 1];
+      if (last) this._setHud(meta, last.pHp ?? 0, last.eHp ?? 0);
+      onDone?.();
+    };
+
+    this._combat = { timer: null, i: 0, frames, meta, finish };
+
+    const addLine = (f) => {
+      const d = document.createElement('div');
+      d.className = `log-entry k-${f.kind}`;
+      d.innerHTML = f.html;
+      logBox.appendChild(d);
+      logBox.scrollTop = logBox.scrollHeight;
+    };
+    const react = (f) => {
+      const k = f.kind;
+      if (k === 'hit' || k === 'skill') { this._flash('hud-e-box'); FX.play(k === 'skill' ? 'skill' : 'hit'); }
+      else if (k === 'crit') { this._flash('hud-e-box', 'crit'); FX.play('crit'); FX.vibrate(25); }
+      else if (k === 'e-hit') { this._flash('hud-p-box'); FX.play('hit'); FX.vibrate(18); }
+      else if (k === 'e-crit') { this._flash('hud-p-box', 'crit'); FX.play('crit'); FX.vibrate(40); }
+      else if (k === 'dodge-e' || k === 'dodge-p') FX.play('dodge');
+      else if (k === 'bleed') FX.play('bleed');
+      else if (k === 'heal' || k === 'leech') FX.play('heal');
+      else if (k === 'boss') FX.play('boss');
+    };
+
+    if (!animate) {
+      frames.forEach(addLine);
+      finish();
+      return;
+    }
+
+    skip.classList.remove('hidden');
+    let lastP = meta.playerMaxHp, lastE = meta.enemyMaxHp;
+    const step = () => {
+      const c = this._combat;
+      if (!c) return;
+      if (c.i >= frames.length) { c.timer = setTimeout(finish, 450); return; }
+      const f = frames[c.i++];
+      if (typeof f.pHp === 'number') lastP = f.pHp;
+      if (typeof f.eHp === 'number') lastE = f.eHp;
+      addLine(f);
+      this._setHud(meta, lastP, lastE);
+      react(f);
+      const slow = f.kind === 'boss' || f.kind === 'lore' || f.kind === 'win' || f.kind === 'lose';
+      c.timer = setTimeout(step, slow ? 650 : (f.kind === 'info' ? 220 : 340));
+    };
+    step();
+  },
+
+  skipCombat() {
+    const c = this._combat;
+    if (!c) return;
+    clearTimeout(c.timer);
+    const logBox = $('combat-log');
+    for (; c.i < c.frames.length; c.i++) {
+      const f = c.frames[c.i];
+      const d = document.createElement('div');
+      d.className = `log-entry k-${f.kind}`;
+      d.innerHTML = f.html;
+      logBox.appendChild(d);
+    }
+    logBox.scrollTop = logBox.scrollHeight;
+    c.finish();
+  },
+
+  _flash(id, cls = 'flash') {
+    const el = $(id);
+    if (!el) return;
+    el.classList.remove('flash', 'crit');
+    void el.offsetWidth;
+    el.classList.add(cls);
   }
 };

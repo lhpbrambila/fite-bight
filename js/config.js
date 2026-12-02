@@ -6,7 +6,7 @@
 export const GameConfig = {
   storageKey: 'noctis_dominion_save_v4',
   legacyKeys: ['noctis_dominion_save_v3', 'noctis_dominion_save_v2', 'noctis_dominion_save_v1'],
-  saveVersion: 4,
+  saveVersion: 5,
   maxOfflineSeconds: 24 * 3600,
 
   curves: {
@@ -39,7 +39,27 @@ export const GameConfig = {
     recruitBaseGold: 250,
     recruitGoldMult: 1.85,
     baseClanSlots: 4,
-    maxSquadSize: 3
+    maxSquadSize: 3,
+
+    // Mitigação de dano por razão (substitui a subtração fixa, que criava "paredes" de invulnerabilidade)
+    armorK: 0.75,
+    skillArmorPierce: 0.30,
+    // Regeneração extra de HP por nível da Muralha Gótica
+    bastionRegenPerLevel: 0.04,
+    // Têmpera Lunar (sumidouro de Fragmentos Lunares): bônus por nível e custos
+    temperStatPerLevel: 0.10,
+    temperCosts: [8, 20, 45],
+    // Limites de tempo
+    maxWorkContinuousSec: 24 * 3600,
+    maxTickGapSec: 90,
+    // Bolsa e nuvem
+    inventoryCap: 60,
+    importInventoryCap: 250,
+    cloudSyncMinIntervalMs: 60000,
+    // Lua (cada fase dura isto, em horas reais)
+    moonPhaseHours: 6,
+    // Expedição: ferimentos quando o esquadrão é fraco para a região
+    injuryBaseSec: 1800
   },
 
   // 1. PRESTÍGIO & DESAFIOS (CHALLENGES)
@@ -98,17 +118,17 @@ export const GameConfig = {
         id: 'blood_thirst',
         name: 'Maldição da Sede',
         iconKey: 'combat.bleed',
-        goalDesc: 'Vencer Andar 15 do Abismo',
+        goalDesc: 'Vencer o Andar 15 do Abismo',
         targetLevel: 10,
         targetAbyss: 15,
-        restrictionDesc: 'Zero cura em combate (poções e drenagem desativadas).',
+        restrictionDesc: 'Zero cura em combate (poções de cura e drenagem desativadas).',
         rewardDesc: '+20% Vitalidade permanente e regeneração fora de combate dobrada.'
       },
       eternal_eclipse: {
         id: 'eternal_eclipse',
         name: 'Eclipse Eterno',
         iconKey: 'moon.new_moon',
-        goalDesc: 'Vencer Andar 20 do Abismo',
+        goalDesc: 'Vencer o Andar 20 do Abismo',
         targetLevel: 12,
         targetAbyss: 20,
         restrictionDesc: 'Inimigos causam +35% dano e rendimento do Trabalho reduzido em 50%.',
@@ -163,7 +183,7 @@ export const GameConfig = {
       id: 'rune_eclipse',
       name: 'Runa do Eclipse',
       iconKey: 'moon.new_moon',
-      desc: 'Converte 15% da Defesa total em Força adicional.'
+      desc: 'Converte 15% da Defesa em Força (a Defesa cai na mesma proporção; máx. 60%).'
     },
     {
       id: 'rune_crimson',
@@ -181,7 +201,7 @@ export const GameConfig = {
       id: 'rune_abyss',
       name: 'Runa do Abismo',
       iconKey: 'subtabs.abyss',
-      desc: '+25% de dano contra Chefes e Mini-Chefes do Abismo.'
+      desc: '+25% de dano contra Chefes de Marco e Mini-Chefes do Abismo.'
     }
   ],
 
@@ -213,7 +233,7 @@ export const GameConfig = {
       iconKey: 'moon.full_moon',
       desc: '+30% Dano para Lobisomens • +30% Dreno e Sangramento para Vampiros.',
       dropMult: 1.0,
-      dmgMult: 1.30,
+      dmgMult: 1.0,            // o bônus de +30% é aplicado só à facção correta no combate
       xpMult: 1.0,
       forgeCostMult: 1.0
     },

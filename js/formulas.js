@@ -1,6 +1,6 @@
 /**
  * ============================================================================
- * FORMULAS.JS — CÁLCULOS CRUZADOS V4 SEM INFLAÇÃO QUEBRADA
+ * FORMULAS.JS — CÁLCULOS CRUZADOS V5
  * ============================================================================
  */
 import { GameConfig } from './config.js';
@@ -36,6 +36,10 @@ export const Formulas = {
     return SafeMath.int(cfg.baseCost * Math.pow(cfg.costMult, lvl), 1);
   },
 
+  getClearedFloors(state) {
+    return WorldSystems.getClearedFloors(state.abyss);
+  },
+
   calculatePrestigeGain(state) {
     const minLvl = GameConfig.prestige.minLevelRequired;
     if (state.level < minLvl) return 0;
@@ -43,19 +47,26 @@ export const Formulas = {
     const levelProgress = state.level - minLvl + 1;
     const hideoutSum = (state.hideout.crypt || 0) + (state.hideout.altar || 0) + (state.hideout.bastion || 0);
     const bossBonus = (state.bossesDefeated || 0) * 1.5;
-    const abyssBonus = Math.floor((state.abyss?.maxFloor || 1) / 5);
+    const abyssBonus = Math.floor(this.getClearedFloors(state) / 5);
     const eclipseMult = state.challenges?.completed?.eternal_eclipse ? 1.15 : 1.0;
 
     const rawEssence = (Math.pow(levelProgress, 1.35) * 0.6 + (hideoutSum * 0.25) + bossBonus + abyssBonus) * eclipseMult;
     return SafeMath.int(rawEssence, 1);
   },
 
-  getAchievementMultiplier(lifetimeState = {}) {
-    let totalTiers = 0;
+  /** Tiers conquistados por conquista: { kills: 2, gold: 1, ... } */
+  getAchievementTiers(lifetimeState = {}) {
+    const out = {};
     GameConfig.achievements.forEach(ach => {
       const val = lifetimeState[ach.statKey] || 0;
-      totalTiers += ach.tiers.filter(t => val >= t).length;
+      out[ach.id] = ach.tiers.filter(t => val >= t).length;
     });
+    return out;
+  },
+
+  getAchievementMultiplier(lifetimeState = {}) {
+    const tiers = this.getAchievementTiers(lifetimeState);
+    const totalTiers = Object.values(tiers).reduce((a, b) => a + b, 0);
     return 1 + (totalTiers * 0.02); // +2% global por tier conquistado
   },
 
@@ -76,7 +87,7 @@ export const Formulas = {
     };
   },
 
-  // Soma atributos dos equipamentos aplicando nível de aprimoramento da Forja (+1..+20)
+  /** Soma atributos dos equipamentos; usa a MESMA fonte de WorldSystems (forja + têmpera). */
   getEquipmentBonuses(state) {
     const totals = { strength: 0, defense: 0, agility: 0, vitality: 0 };
     if (!state.equipment) return totals;
@@ -87,11 +98,11 @@ export const Formulas = {
     for (const slot of slots) {
       const item = state.equipment[slot];
       if (item && item.stats) {
-        const upgMult = 1 + (item.upgradeLevel || 0) * GameConfig.curves.upgradeStatPerLevel;
-        totals.strength += SafeMath.int(item.stats.strength * upgMult, 0);
-        totals.defense  += SafeMath.int(item.stats.defense  * upgMult, 0);
-        totals.agility  += SafeMath.int(item.stats.agility  * upgMult, 0);
-        totals.vitality += SafeMath.int(item.stats.vitality * upgMult, 0);
+        const eff = WorldSystems.getItemEffectiveStats(item);
+        totals.strength += eff.strength;
+        totals.defense  += eff.defense;
+        totals.agility  += eff.agility;
+        totals.vitality += eff.vitality;
       }
     }
     return totals;
@@ -109,16 +120,19 @@ export const Formulas = {
     const bareHandsBonus = completed.bare_hands ? 1.30 : 1.0;
     const bloodThirstBonus = completed.blood_thirst ? 1.20 : 1.0;
 
-    const defense = SafeMath.int((state.stats.defense + eq.defense) * f.defMult * bastionMult, 1);
+    // Arredondamento (não truncamento): 5 x 1,10 = 5,5 vira 6 — bônus de facção valem desde o nível 1.
+    const defenseBase = SafeMath.rint((state.stats.defense + eq.defense) * f.defMult * bastionMult, 1);
 
-    // Runa do Eclipse: converte 15% da Defesa efetiva em Força
+    // Runa do Eclipse: converte 15% da Defesa por runa em Força (máx. 60%); a Defesa cai na mesma proporção.
     const activeRunes = WorldSystems.getActiveRuneIds(state);
     const eclipseCount = activeRunes.filter(r => r === 'rune_eclipse').length;
-    const convertedStr = Math.floor(defense * 0.15 * eclipseCount);
+    const ratio = Math.min(0.60, 0.15 * eclipseCount);
+    const convertedStr = Math.floor(defenseBase * ratio);
+    const defense = Math.max(1, defenseBase - convertedStr);
 
-    const strength = SafeMath.int(((state.stats.strength + eq.strength) * f.strMult * pMult.combatMult * bareHandsBonus) + convertedStr, 1);
-    const agility  = SafeMath.int((state.stats.agility  + eq.agility)  * f.agiMult, 1);
-    const vitality = SafeMath.int((state.stats.vitality + eq.vitality) * f.vitMult * pMult.combatMult * bloodThirstBonus, 1);
+    const strength = SafeMath.rint(((state.stats.strength + eq.strength) * f.strMult * pMult.combatMult * bareHandsBonus) + convertedStr, 1);
+    const agility  = SafeMath.rint((state.stats.agility  + eq.agility)  * f.agiMult, 1);
+    const vitality = SafeMath.rint((state.stats.vitality + eq.vitality) * f.vitMult * pMult.combatMult * bloodThirstBonus, 1);
 
     return { strength, defense, agility, vitality };
   },
@@ -143,6 +157,24 @@ export const Formulas = {
     return { maxHp, minDmg, maxDmg, armor, dodgeChance, critChance, critDamageMult };
   },
 
+  /**
+   * Mitigação por razão: dano * dano / (dano + armadura*K).
+   * Nunca chega a zero (mínimo 1) e a defesa escala junto com o ataque do inimigo.
+   */
+  mitigate(rawDamage, armor) {
+    const raw = Math.max(0, Number(rawDamage) || 0);
+    const a = Math.max(0, Number(armor) || 0) * GameConfig.curves.armorK;
+    if (raw + a <= 0) return 1;
+    return Math.max(1, Math.floor((raw * raw) / (raw + a)));
+  },
+
+  getHpRegenPctPerMin(state) {
+    const c = GameConfig.curves;
+    const bastion = 1 + SafeMath.int(state.hideout?.bastion, 0) * c.bastionRegenPerLevel;
+    const bloodThirst = state.challenges?.completed?.blood_thirst ? 2.0 : 1.0;
+    return c.hpRegenPctPerMin * bastion * bloodThirst;
+  },
+
   getWorkHourlyRates(state) {
     const f = GameConfig.factions[state.faction] || GameConfig.factions.vampire;
     const c = GameConfig.curves;
@@ -158,6 +190,28 @@ export const Formulas = {
     return {
       goldPerHour: SafeMath.int(baseGold * f.goldMult * altarMult * pMult.goldMult * eclipsePenalty, 1),
       xpPerHour: SafeMath.int(baseXp * altarMult * pMult.xpMult * moon.xpMult * eclipsePenalty, 1)
+    };
+  },
+
+  /** Trabalho acumulado. O modo contínuo tem teto (maxWorkContinuousSec) para não ser infinito. */
+  calculateWorkAccrued(state, nowMs) {
+    const act = state.activity;
+    const cap = GameConfig.curves.maxWorkContinuousSec;
+    const elapsedSec = Math.max(0, Math.floor((nowMs - act.startTime) / 1000));
+    const dur = act.durationSec;
+    const limitSec = dur > 0 ? dur : cap;
+    const effectiveSec = Math.min(elapsedSec, limitSec);
+    const rates = this.getWorkHourlyRates(state);
+
+    return {
+      elapsedSec,
+      effectiveSec,
+      limitSec,
+      isFinished: elapsedSec >= limitSec,
+      isContinuous: dur === 0,
+      progressPct: Math.min(100, (effectiveSec / limitSec) * 100),
+      gold: SafeMath.int((effectiveSec / 3600) * rates.goldPerHour, 0),
+      xp: SafeMath.int((effectiveSec / 3600) * rates.xpPerHour, 0)
     };
   },
 

@@ -2,12 +2,14 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#13131a" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>Noctis Dominion — Idle RPG Gótico (Fase 4)</title>
+  <title>Noctis Dominion — Idle RPG Gótico</title>
   <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" href="./css/style.css" />
   <link rel="stylesheet" href="./css/icons.css" />
 </head>
@@ -36,6 +38,21 @@
         <span class="bonus-tag">+10% Força • +15% Vitalidade</span>
       </div>
     </div>
+
+    <details class="onboard-cloud">
+      <summary>Já tem um herói na nuvem? Entrar</summary>
+      <div class="input-group"><input type="email" id="onboard-email" placeholder="E-mail da conta..." autocomplete="email" /></div>
+      <div class="input-group"><input type="password" id="onboard-password" placeholder="Senha..." autocomplete="current-password" /></div>
+      <button class="btn btn-block" id="btn-onboard-login">Entrar e carregar herói</button>
+      <p id="onboard-cloud-msg" class="onboard-msg" role="status"></p>
+    </details>
+  </section>
+
+  <!-- PRÓLOGO -->
+  <section id="prologue-screen" class="prologue-screen hidden">
+    <h2 id="prologue-title" class="gothic-title"></h2>
+    <p id="prologue-text" class="prologue-text" aria-live="polite"></p>
+    <button id="btn-prologue-go" class="btn btn-primary btn-block">Pular</button>
   </section>
 
   <!-- APP PRINCIPAL -->
@@ -49,7 +66,7 @@
             <div class="char-meta" id="ui-subtitle">Nvl 1 • Vampiro</div>
           </div>
         </div>
-        <div id="ui-moon-badge" style="font-size: 0.74rem; background:var(--bg-elevated); padding:4px 8px; border-radius:99px; border:1px solid var(--border-subtle); display:inline-flex; align-items:center; gap:5px;">
+        <div id="ui-moon-badge" class="moon-badge">
           <span data-icon="moon.new_moon" data-size="sm" data-tone="moon"></span> Lua Nova
         </div>
       </div>
@@ -127,11 +144,17 @@
               <span style="display:inline-flex; align-items:center; gap:6px;"><span data-icon="subtabs.abyss" data-size="sm" data-tone="soul"></span> O Abismo (Infinito)</span>
               <span style="font-size: 0.74rem; color: #c084fc;" id="ui-abyss-floor">Andar 1</span>
             </div>
-            <p style="font-size:0.74rem; color:var(--text-secondary); margin-bottom:8px;">
-              Não consome energia. Mini-chefes a cada 10 andares com mecânicas especiais e Sucata Arcana.
+            <p class="target-sub" style="margin-bottom:6px;">
+              Não consome energia. Mini-chefes a cada 10 andares. Vencer o andar-limite avança; andares antigos servem para farm.
             </p>
+            <div id="ui-abyss-zone" class="abyss-zone"></div>
+            <div class="abyss-nav">
+              <button class="btn btn-sm" id="btn-abyss-prev" aria-label="Andar anterior">◀ Anterior</button>
+              <button class="btn btn-sm" id="btn-abyss-top">Fronteira</button>
+              <button class="btn btn-sm" id="btn-abyss-next" aria-label="Próximo andar">Próximo ▶</button>
+            </div>
             <div id="ui-abyss-enemy" style="background:var(--bg-elevated); padding:10px; border-radius:8px; margin-bottom:10px;"></div>
-            <button class="btn btn-primary btn-block" id="btn-fight-abyss"><span data-icon="nav.hunt" data-size="sm"></span> Desafiar Andar Atual</button>
+            <button class="btn btn-primary btn-block" id="btn-fight-abyss"><span data-icon="nav.hunt" data-size="sm"></span> Desafiar Andar</button>
           </div>
         </div>
 
@@ -150,8 +173,13 @@
         </div>
 
         <div class="card" style="margin-top:12px;">
-          <div class="card-title"><span>Relatório Tático</span></div>
-          <div class="combat-log" id="combat-log">
+          <div class="card-title"><span>Relatório Tático</span><button class="btn btn-sm hidden" id="btn-skip-combat">Pular ▸▸</button></div>
+          <div id="combat-hud" class="combat-hud hidden">
+            <div class="hud-side" id="hud-p-box"><span id="hud-p-name" class="hud-name"></span><div class="hp-bar"><div id="hud-p-fill" class="hp-fill"></div></div><small id="hud-p-hp"></small></div>
+            <div class="hud-vs">⚔</div>
+            <div class="hud-side right" id="hud-e-box"><span id="hud-e-name" class="hud-name"></span><div class="hp-bar"><div id="hud-e-fill" class="hp-fill enemy"></div></div><small id="hud-e-hp"></small></div>
+          </div>
+          <div class="combat-log" id="combat-log" aria-live="off">
             <div style="color: var(--text-muted); text-align: center;">Aguardando combate...</div>
           </div>
         </div>
@@ -176,7 +204,7 @@
                 <button class="work-option-btn selected" data-hours="1"><strong>1 Hora</strong><span>Turno rápido</span></button>
                 <button class="work-option-btn" data-hours="4"><strong>4 Horas</strong><span>Vigília noturna</span></button>
                 <button class="work-option-btn" data-hours="8"><strong>8 Horas</strong><span>Sono profundo</span></button>
-                <button class="work-option-btn" data-hours="0"><strong>Contínuo (∞)</strong><span>Até coletar</span></button>
+                <button class="work-option-btn" data-hours="0"><strong>Contínuo (∞)</strong><span>Até coletar (máx. 24h)</span></button>
               </div>
               <button class="btn btn-primary btn-block" id="btn-start-work">Iniciar Trabalho</button>
             </div>
@@ -312,16 +340,16 @@
           <!-- NUVEM SUPABASE -->
           <div class="card" style="margin-bottom:12px; border-color: rgba(168, 85, 247, 0.45);">
             <div class="card-title">
-              <span>Nuvem (Supabase Sync)</span>
+              <span>Nuvem (Supabase)</span>
               <span id="ui-cloud-status" style="font-size:0.7rem; color:var(--text-secondary);">Offline</span>
             </div>
 
             <div id="cloud-auth-logged-out">
               <div class="input-group" style="margin-bottom:8px;">
-                <input type="email" id="cloud-email" placeholder="E-mail da conta..." />
+                <input type="email" id="cloud-email" placeholder="E-mail da conta..." autocomplete="email" />
               </div>
               <div class="input-group" style="margin-bottom:8px;">
-                <input type="password" id="cloud-password" placeholder="Senha (mín. 6 caracteres)..." />
+                <input type="password" id="cloud-password" placeholder="Senha (mín. 6 caracteres)..." autocomplete="current-password" />
               </div>
               <div class="btn-row">
                 <button class="btn btn-primary" id="btn-cloud-login">Entrar</button>
@@ -340,6 +368,16 @@
               </div>
               <button class="btn btn-sm btn-block" id="btn-cloud-logout">Sair da Conta</button>
             </div>
+            <button class="btn btn-primary btn-block hidden-resume" id="btn-cloud-resume" style="display:none; margin-top:8px;">Resolver conflito de sincronização</button>
+            <p id="ui-cloud-note" class="target-sub" style="margin-top:8px;"></p>
+          </div>
+
+          <div class="card" style="margin-bottom:12px;">
+            <div class="card-title"><span>Efeitos & Imersão (este aparelho)</span></div>
+            <label class="toggle-row"><span>Efeitos sonoros</span><input type="checkbox" id="opt-sfx" /></label>
+            <label class="toggle-row"><span>Vibração</span><input type="checkbox" id="opt-vibrate" /></label>
+            <label class="toggle-row"><span>Combate animado</span><input type="checkbox" id="opt-animate" /></label>
+            <label class="toggle-row"><span>Ambiente sombrio (som contínuo)</span><input type="checkbox" id="opt-ambient" /></label>
           </div>
 
           <div class="card" style="margin-bottom:12px;">
@@ -352,7 +390,7 @@
           </div>
 
           <div class="card" style="margin-bottom:12px;">
-            <div class="card-title"><span>Validação de Integridade v4</span></div>
+            <div class="card-title"><span>Validação de Integridade</span></div>
             <button class="btn btn-block" id="btn-run-tests"><span data-icon="actions.test" data-size="sm"></span> Executar Testes de Fórmulas e Sistemas</button>
             <div id="diagnostics-output" style="margin-top: 8px; font-size: 0.76rem; display:flex; flex-direction:column; gap:4px;"></div>
           </div>
@@ -386,7 +424,16 @@
     </div>
   </div>
 
-  <div id="toast" class="toast"></div>
+  <!-- DIÁLOGO GENÉRICO -->
+  <div id="dialog-modal" class="modal-overlay hidden">
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+      <h3 id="dialog-title"></h3>
+      <div id="dialog-body" class="dialog-body"></div>
+      <div id="dialog-buttons" class="dialog-buttons"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script type="module" src="./js/main.js"></script>
 </body>

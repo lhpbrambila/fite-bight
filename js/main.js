@@ -1,3 +1,13 @@
+/**
+ * ============================================================================
+ * MAIN.JS — ORQUESTRAÇÃO DO JOGO (V5)
+ * ============================================================================
+ * Princípios desta versão:
+ *  - O jogo NUNCA espera a nuvem: boot imediato, Supabase inicia em segundo plano.
+ *  - bootGame é idempotente (login/import em aparelho novo funcionam).
+ *  - Nenhuma sobrescrita silenciosa entre save local e nuvem (ver sync.js).
+ *  - O tick de 1s só atualiza números; listas são redesenhadas por evento.
+ */
 import { GameConfig } from './config.js';
 import { Formulas } from './formulas.js';
 import { Generators } from './generators.js';
@@ -7,27 +17,456 @@ import { CombatEngine } from './combat.js';
 import { StateManager } from './state.js';
 import { Diagnostics } from './tests.js';
 import { UI } from './ui.js';
-import { SafeMath } from './utils.js';
+import { SafeMath, escapeHtml } from './utils.js';
 import { CloudSync } from './supabase.js';
+import { Narrative } from './narrative.js';
+import { FX } from './fx.js';
+import { decideSync, detectDrift, summarizeSave, SYNC_REASON_TEXT } from './sync.js';
 
-let huntTargets = [];
-let currentBoss = null;
+const Game = {
+  huntTargets: [],
+  currentBoss: null,
+  booted: false,
+  tickTimer: null,
+  ticks: 0,
+  tickErrors: 0,
+  notified: { work: false, expKey: null },
+  reconciling: false,
+  lastDriftCheck: 0
+};
+let callbacks = null;
 
-async function init() {
-  const hasSave = StateManager.load();
-  const state = StateManager.state;
+// ============================================================================
+// UTILITÁRIOS DE ESTADO
+// ============================================================================
+function refreshUI() { UI.renderAll(); }
 
-  const callbacks = {
-    onCreateChar(faction) {
-      const nameInput = document.getElementById('player-name-input').value;
-      StateManager.state = StateManager.createDefaultState(nameInput, faction);
-      const profile = Formulas.getCombatProfile(Formulas.getEffectiveStats(StateManager.state), 1, StateManager.state);
-      StateManager.state.currentHp = profile.maxHp;
+function clampResources() {
+  const s = StateManager.state;
+  const profile = Formulas.getCombatProfile(Formulas.getEffectiveStats(s), s.level, s);
+  s.currentHp = Math.min(profile.maxHp, Math.max(1, Math.floor(s.currentHp)));
+  s.currentEnergy = Math.min(Formulas.getMaxEnergy(s), s.currentEnergy);
+}
+
+function grantXp(amount) {
+  const s = StateManager.state;
+  s.xp += SafeMath.int(amount, 0);
+  let gained = 0;
+  while (s.xp >= Formulas.xpToNextLevel(s.level)) {
+    s.xp -= Formulas.xpToNextLevel(s.level);
+    s.level += 1;
+    gained++;
+  }
+  if (gained > 0) {
+    const profile = Formulas.getCombatProfile(Formulas.getEffectiveStats(s), s.level, s);
+    s.currentHp = profile.maxHp;
+    s.currentEnergy = Formulas.getMaxEnergy(s);
+    Game.huntTargets = Generators.generateHuntTargets(s.level);
+    UI.triggerPulse('ui-name');
+  }
+  return { gained, level: s.level };
+}
+
+function addGold(amount) {
+  const s = StateManager.state;
+  s.gold += amount;
+  s.lifetime.totalGoldEarned += amount;
+}
+
+function checkAchievements() {
+  const s = StateManager.state;
+  const now = Formulas.getAchievementTiers(s.lifetime);
+  const prev = s.flags.achTiers;
+  if (!prev) { s.flags.achTiers = now; return; }
+  GameConfig.achievements.forEach(ach => {
+    if (now[ach.id] > (prev[ach.id] || 0)) {
+      const title = Narrative.getAchievementTitle(ach.id, now[ach.id]);
+      UI.showToast(`Conquista: ${ach.name} — Tier ${now[ach.id]}${title ? ` • «${title}»` : ''}`);
+      FX.play('levelup');
+    }
+  });
+  s.flags.achTiers = now;
+}
+
+function findInvIdx(uid) {
+  return StateManager.state.inventory.findIndex(i => i.uid === uid);
+}
+
+function releaseRunes(item) {
+  const runes = WorldSystems.extractRunes(item);
+  if (runes.length) StateManager.state.runes.push(...runes);
+  return runes.length;
+}
+
+function cloudErrorText(e) {
+  const m = String(e?.message || e || '');
+  if (/invalid login credentials/i.test(m)) return 'E-mail ou senha incorretos.';
+  if (/email not confirmed/i.test(m)) return 'Confirme seu e-mail antes de entrar.';
+  if (/rate limit|too many/i.test(m)) return 'Muitas tentativas. Aguarde um pouco.';
+  if (/already registered|already been registered/i.test(m)) return 'Este e-mail já tem conta. Use "Entrar".';
+  if (/password/i.test(m) && /6/.test(m)) return 'A senha precisa ter ao menos 6 caracteres.';
+  if (/failed to fetch|network/i.test(m)) return 'Sem conexão com a nuvem.';
+  return m || 'Erro desconhecido.';
+}
+
+// ============================================================================
+// COMBATE
+// ============================================================================
+function appendFrame(res, html, kind = 'info') {
+  const last = res.frames[res.frames.length - 1] || { pHp: 0, eHp: 0 };
+  res.frames.push({ html, kind, pHp: last.pHp, eHp: last.eHp });
+  res.logs.push(html);
+}
+
+function executeSingleBattle(enemy, { milestoneBoss = false, abyss = false } = {}) {
+  const s = StateManager.state;
+  const res = CombatEngine.simulateBattle(s, enemy);
+  s.currentHp = res.remainingHp;
+  s.lifetime.critsLanded += res.critsLanded;
+  s.quests.forEach(q => { if (q.type === 'crits') q.progress += res.critsLanded; });
+  res.levelUps = 0;
+  res.bagFull = false;
+
+  if (res.won) {
+    addGold(res.rewardGold);
+    s.lifetime.totalKills += 1;
+    s.materials.scrap += res.rewardScrap;
+    res.levelUps += grantXp(res.rewardXp).gained;
+    s.quests.forEach(q => { if (q.type === 'kills') q.progress += 1; });
+
+    if (res.droppedItem) {
+      const r = WorldSystems.addToBag(s, res.droppedItem);
+      if (!r.stored) {
+        res.bagFull = true;
+        appendFrame(res, `<span class="log-lore">Bolsa cheia: ${escapeHtml(res.droppedItem.name)} foi sucatado (+${r.scrap} Sucata Arcana).</span>`, 'info');
+      }
+    }
+
+    if (milestoneBoss) {
+      s.bossesDefeated += 1;
+      Game.currentBoss = Generators.generateMilestoneBoss(s.bossesDefeated);
+    }
+
+    if (abyss) {
+      if (enemy.speciesId) s.bestiary[enemy.speciesId] = (s.bestiary[enemy.speciesId] || 0) + 1;
+      res.progressed = WorldSystems.applyAbyssVictory(s.abyss, enemy.floor);
+      s.lifetime.maxAbyssFloor = Math.max(s.lifetime.maxAbyssFloor, Formulas.getClearedFloors(s));
+      if (res.progressed) {
+        const z0 = AbyssEngine.getZone(enemy.floor);
+        const z1 = AbyssEngine.getZone(enemy.floor + 1);
+        if (z0.name !== z1.name) appendFrame(res, `<span class="log-lore">Você desce mais fundo: <strong>${escapeHtml(z1.name)}</strong>. ${escapeHtml(z1.lore)}</span>`, 'lore');
+      }
+    }
+  } else {
+    res.levelUps += grantXp(res.rewardXp).gained;
+  }
+
+  if (res.levelUps > 0) {
+    appendFrame(res, `<span class="log-win">${escapeHtml(Narrative.levelUpLine(s.level))}</span>`, 'levelup');
+  }
+  return res;
+}
+
+function afterBattle(res) {
+  FX.play(res.won ? 'win' : 'lose');
+  if (res.won) FX.vibrate(40); else FX.vibrate([60, 40, 90]);
+  if (res.droppedItem && !res.bagFull) setTimeout(() => FX.play('drop'), 220);
+  if (res.levelUps > 0) {
+    UI.showToast(`Nível ${StateManager.state.level}! HP e Energia restaurados.`);
+    setTimeout(() => FX.play('levelup'), 350);
+  }
+  checkAchievements();
+}
+
+/** Executa uma batalha com replay animado. Retorna false se não pôde começar. */
+function startBattle(enemy, opts, preFn) {
+  if (UI.isCombatBusy()) { UI.showToast('Combate em andamento — toque em "Pular" para encerrar.'); return false; }
+  UI.freezeHeader(); // evita "spoiler": o cabeçalho só muda quando o replay termina
+  if (preFn) preFn();
+  const res = executeSingleBattle(enemy, opts);
+  StateManager.save();
+  UI.presentBattle(res, {
+    playerName: StateManager.state.name,
+    enemyName: enemy.name,
+    isBoss: Boolean(enemy.isBoss),
+    playerMaxHp: res.playerMaxHp,
+    enemyMaxHp: res.enemyMaxHp
+  }, () => {
+    UI.unfreezeHeader();
+    afterBattle(res);
+    refreshUI();
+  });
+  return true;
+}
+
+// ============================================================================
+// TEMPO: TICK, OFFLINE, NOTIFICAÇÕES
+// ============================================================================
+function processOfflineProgress() {
+  const s = StateManager.state;
+  const now = Date.now();
+  const rawElapsedSec = Math.max(0, Math.floor((now - s.lastTickTime) / 1000));
+  s.lastTickTime = now;
+  if (rawElapsedSec < 60) return false;
+
+  const capped = rawElapsedSec > GameConfig.maxOfflineSeconds;
+  const offlineSec = Math.min(rawElapsedSec, GameConfig.maxOfflineSeconds);
+  const passiveGold = SafeMath.int((offlineSec / 3600) * Formulas.getPassiveGoldPerHour(s), 0);
+
+  const profile = Formulas.getCombatProfile(Formulas.getEffectiveStats(s), s.level, s);
+  const maxEnergy = Formulas.getMaxEnergy(s);
+  s.currentHp = Math.min(profile.maxHp, s.currentHp + profile.maxHp * Formulas.getHpRegenPctPerMin(s) * (offlineSec / 60));
+  s.currentEnergy = Math.min(maxEnergy, s.currentEnergy + GameConfig.curves.energyRegenPerMin * (offlineSec / 60));
+  if (passiveGold > 0) addGold(passiveGold);
+
+  const work = s.activity.type === 'working' ? Formulas.calculateWorkAccrued(s, now) : null;
+  const exp = s.expedition;
+  const expReady = Boolean(exp && (now - exp.startTime) / 1000 >= exp.durationSec);
+
+  const chron = Narrative.offlineChronicle({
+    state: s, offlineSec, passiveGold, capped,
+    workFinished: Boolean(work?.isFinished), expeditionReady: expReady,
+    moon: WorldSystems.getCurrentMoonPhase(now)
+  });
+  if (chron.rewards.gold > 0) addGold(chron.rewards.gold);
+  s.materials.scrap += chron.rewards.scrap;
+  s.materials.lunarShards += chron.rewards.shards;
+
+  UI.showOfflineModal(chron.html);
+  StateManager.save();
+  return true;
+}
+
+function tickLoop() {
+  const s = StateManager.state;
+  if (!s?.created) return;
+  const now = Date.now();
+  const rawDt = (now - s.lastTickTime) / 1000;
+
+  if (rawDt < 0) { s.lastTickTime = now; return; }              // relógio do aparelho voltou
+  if (rawDt > GameConfig.curves.maxTickGapSec) {                // aba suspensa / aparelho dormiu
+    processOfflineProgress();
+    return;
+  }
+  s.lastTickTime = now;
+
+  const profile = Formulas.getCombatProfile(Formulas.getEffectiveStats(s), s.level, s);
+  const maxEnergy = Formulas.getMaxEnergy(s);
+  s.currentHp = Math.min(profile.maxHp, s.currentHp + (profile.maxHp * Formulas.getHpRegenPctPerMin(s) * (rawDt / 60)));
+  s.currentEnergy = Math.min(maxEnergy, s.currentEnergy + (GameConfig.curves.energyRegenPerMin * (rawDt / 60)));
+
+  const passivePerSec = Formulas.getPassiveGoldPerHour(s) / 3600;
+  if (passivePerSec > 0) addGold(passivePerSec * rawDt);
+
+  notifyTimers(now);
+
+  Game.ticks++;
+  if (Game.ticks % 10 === 0) StateManager.save();
+}
+
+function notifyTimers(now) {
+  const s = StateManager.state;
+  if (s.activity.type === 'working') {
+    const w = Formulas.calculateWorkAccrued(s, now);
+    if (w.isFinished && !Game.notified.work) {
+      Game.notified.work = true;
+      UI.showToast('Seu turno de vigília terminou — colete o fruto do trabalho.');
+      FX.play('coin');
+    }
+  } else {
+    Game.notified.work = false;
+  }
+
+  if (s.expedition) {
+    const key = s.expedition.startTime;
+    const done = (now - s.expedition.startTime) / 1000 >= s.expedition.durationSec;
+    if (done && Game.notified.expKey !== key) {
+      Game.notified.expKey = key;
+      UI.showToast('O esquadrão retornou das trevas! Colete as recompensas.');
+      FX.play('coin');
+      FX.vibrate(80);
+    }
+  }
+}
+
+function safeTick() {
+  try {
+    tickLoop();
+    UI.tick();
+    Game.tickErrors = 0;
+  } catch (e) {
+    console.error('Erro no tick:', e);
+    Game.tickErrors++;
+    if (Game.tickErrors === 5) UI.showToast('Algo deu errado no jogo. Se persistir, exporte o save e recarregue.');
+  }
+}
+
+// ============================================================================
+// PRESTÍGIO
+// ============================================================================
+function performPrestigeReset(essenceGain, challengeId) {
+  const old = StateManager.state;
+  const fresh = StateManager.createDefaultState(old.name, old.faction);
+  fresh.prestige = {
+    ...old.prestige,
+    count: old.prestige.count + (essenceGain > 0 ? 1 : 0),
+    essence: old.prestige.essence + essenceGain
+  };
+  fresh.gold = 120 + (fresh.prestige.count * GameConfig.prestige.startingGoldPerAwakening);
+  fresh.challenges = { active: challengeId, completed: { ...old.challenges.completed } };
+  fresh.bestiary = { ...old.bestiary };
+  fresh.lifetime = { ...old.lifetime };
+  fresh.followers = old.followers.map(f => ({ ...f, onExpedition: false }));
+  // Itens raros demais para se perder num reinício: runas soltas e Fragmentos Lunares persistem.
+  fresh.runes = old.runes;
+  fresh.materials.lunarShards = old.materials.lunarShards;
+  fresh.flags = { ...old.flags };
+  fresh.cloudOwnerId = old.cloudOwnerId;
+  fresh.cloudSyncedAt = old.cloudSyncedAt;
+
+  StateManager.state = fresh;
+  UI.selectedSquad.clear();
+  Game.huntTargets = Generators.generateHuntTargets(1);
+  Game.currentBoss = Generators.generateMilestoneBoss(0);
+  Game.notified = { work: false, expKey: null };
+  clampResources();
+  StateManager.save();
+  refreshUI();
+}
+
+// ============================================================================
+// NUVEM (SUPABASE)
+// ============================================================================
+async function adoptRemote(remoteRow, userId, auto = false) {
+  StateManager.applyRemote(remoteRow, userId);
+  callbacks.onAfterImport();
+  UI.showToast(auto
+    ? `Herói ${StateManager.state.name} carregado da nuvem!`
+    : 'Save da nuvem carregado!');
+}
+
+/** Compara local × nuvem e age sem nunca sobrescrever em silêncio. */
+async function reconcileWithCloud() {
+  const user = CloudSync.user;
+  if (!user || Game.reconciling) return;
+  Game.reconciling = true;
+  try {
+    const row = await CloudSync.pullSave();
+    const remote = row?.save_data || null;
+    const decision = decideSync({
+      local: StateManager.state, remote, userId: user.id, deviceId: StateManager.getDeviceId()
+    });
+
+    if (decision.action === 'load-remote') {
+      await adoptRemote(row, user.id, true);
+    } else if (decision.action === 'push-local') {
+      StateManager.cloudPaused = false;
+      const s = StateManager.state;
+      if (!remote || s.updatedAt > (s.cloudSyncedAt || 0)) {
+        await StateManager.forcePush();
+      } else {
+        StateManager.markSynced(s.cloudSyncedAt, user.id, row?.updated_at);
+      }
+    } else if (decision.action === 'ask') {
+      const choice = await UI.syncChoiceDialog(decision, SYNC_REASON_TEXT[decision.reason]);
+      if (choice === 'cloud') {
+        await adoptRemote(row, user.id);
+      } else if (choice === 'local') {
+        const ok = await UI.confirm({
+          title: 'Substituir o save da nuvem?',
+          html: '<p>O herói que está na nuvem será <strong>sobrescrito</strong> pelo deste aparelho. Isso não pode ser desfeito.</p>',
+          okLabel: 'Sim, substituir', danger: true
+        });
+        if (ok) {
+          await StateManager.forcePush();
+          UI.showToast('Nuvem atualizada com o herói deste aparelho.');
+        } else {
+          StateManager.cloudPaused = true;
+          UI.showToast('Sincronização pausada. Decida quando quiser na aba Perfil.');
+        }
+      } else {
+        StateManager.cloudPaused = true;
+        UI.showToast('Sincronização pausada. Decida quando quiser na aba Perfil.');
+      }
+    }
+  } catch (e) {
+    UI.showToast(`Nuvem: ${cloudErrorText(e)}`);
+  } finally {
+    Game.reconciling = false;
+    UI.renderTabIfActive('tab-settings');
+  }
+}
+
+async function checkCloudDrift() {
+  if (!CloudSync.user || !CloudSync.isReady() || StateManager.cloudPaused || Game.reconciling) return;
+  if (!StateManager.state?.created || Date.now() - Game.lastDriftCheck < 30000) return;
+  Game.lastDriftCheck = Date.now();
+  try {
+    const meta = await CloudSync.pullMeta();
+    if (detectDrift({ state: StateManager.state, userId: CloudSync.user.id, deviceId: StateManager.getDeviceId(), meta })) {
+      await reconcileWithCloud();
+    }
+  } catch (e) { console.warn('Verificação de deriva falhou:', e?.message || e); }
+}
+
+async function initCloud() {
+  if (!CloudSync.isAvailable()) return;
+  UI.renderTabIfActive('tab-settings');
+  const user = await CloudSync.init((u, event) => {
+    // Nunca chamar o Supabase dentro deste callback: adia para fora da pilha dele.
+    setTimeout(() => {
+      if (event === 'SIGNED_OUT') StateManager.cloudPaused = false;
+      UI.renderTabIfActive('tab-settings');
+    }, 0);
+  });
+  UI.renderTabIfActive('tab-settings');
+  if (user && StateManager.state?.created) {
+    Game.lastDriftCheck = Date.now();
+    await reconcileWithCloud();
+  }
+}
+
+// ============================================================================
+// SERVICE WORKER
+// ============================================================================
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator) || !/^https?:$/.test(location.protocol)) return;
+  const run = () => {
+    navigator.serviceWorker.register('./sw.js').then(reg => {
+      reg.addEventListener('updatefound', () => {
+        const worker = reg.installing;
+        if (!worker) return;
+        worker.addEventListener('statechange', () => {
+          if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+            UI.showToast('Nova versão instalada — recarregue a página para atualizar.');
+          }
+        });
+      });
+    }).catch(e => console.warn('Service worker:', e));
+  };
+  if (document.readyState === 'complete') run();
+  else window.addEventListener('load', run, { once: true });
+}
+
+// ============================================================================
+// CALLBACKS DA INTERFACE
+// ============================================================================
+function buildCallbacks() {
+  return {
+    // ---------------- criação de personagem
+    onCreateChar(faction, name) {
+      const st = StateManager.createDefaultState(name, faction);
+      StateManager.state = st;
+      const profile = Formulas.getCombatProfile(Formulas.getEffectiveStats(st), 1, st);
+      st.currentHp = profile.maxHp;
+      StateManager.cloudPaused = false;
       StateManager.save();
-      document.getElementById('faction-screen').classList.add('hidden');
       bootGame();
+      // Se já houver sessão na nuvem, avalia vínculo (pergunta antes de sobrescrever qualquer coisa).
+      if (CloudSync.user) reconcileWithCloud();
     },
 
+    // ---------------- herói
     onUpgradeStat(statKey) {
       const s = StateManager.state;
       if (s.activity.type !== 'idle') return;
@@ -36,18 +475,17 @@ async function init() {
       s.gold -= cost;
       s.stats[statKey] += 1;
       clampResources();
+      FX.play('click');
       StateManager.save();
       refreshUI();
     },
 
+    // ---------------- trabalho
     onStartWork(hours) {
       const s = StateManager.state;
       if (s.activity.type !== 'idle') return;
-      s.activity = {
-        type: 'working',
-        startTime: Date.now(),
-        durationSec: hours > 0 ? hours * 3600 : 0
-      };
+      s.activity = { type: 'working', startTime: Date.now(), durationSec: hours > 0 ? hours * 3600 : 0 };
+      Game.notified.work = false;
       StateManager.save();
       refreshUI();
     },
@@ -55,11 +493,13 @@ async function init() {
     onClaimWork() {
       const s = StateManager.state;
       if (s.activity.type !== 'working') return;
-      const accrued = calculateWorkAccrued(Date.now());
-      s.gold += accrued.gold;
-      s.lifetime.totalGoldEarned += accrued.gold;
-      grantXp(accrued.xp);
+      const accrued = Formulas.calculateWorkAccrued(s, Date.now());
+      addGold(accrued.gold);
+      const lv = grantXp(accrued.xp);
       s.activity = { type: 'idle', startTime: 0, durationSec: 0 };
+      FX.play('coin');
+      if (lv.gained > 0) FX.play('levelup');
+      checkAchievements();
       StateManager.save();
       refreshUI();
       UI.showToast(`Coletado: +${SafeMath.formatNumber(accrued.gold)} Ouro e +${SafeMath.formatNumber(accrued.xp)} XP!`);
@@ -68,6 +508,7 @@ async function init() {
     onUpgradeHideout(buildingId) {
       const s = StateManager.state;
       const cfg = GameConfig.hideoutBuildings[buildingId];
+      if (!cfg) return;
       const lvl = s.hideout[buildingId] || 0;
       if (lvl >= cfg.maxLevel) return;
       const cost = Formulas.hideoutUpgradeCost(buildingId, lvl, s);
@@ -75,18 +516,21 @@ async function init() {
       s.gold -= cost;
       s.hideout[buildingId] = lvl + 1;
       clampResources();
+      FX.play('click');
       StateManager.save();
       refreshUI();
     },
 
+    // ---------------- clã & expedições
     onRecruitFollower() {
       const s = StateManager.state;
       const maxSlots = WorldSystems.getMaxClanSlots(s);
       const cost = WorldSystems.getRecruitCost(s.followers.length);
       if (s.followers.length >= maxSlots || s.gold < cost || s.expedition) return;
       s.gold -= cost;
-      const follower = WorldSystems.generateFollower(s.level);
+      const follower = WorldSystems.generateFollower(s.level, s.followers);
       s.followers.push(follower);
+      FX.play('drop');
       StateManager.save();
       refreshUI();
       UI.showToast(`${follower.name} (${follower.className}) juntou-se ao clã!`);
@@ -94,17 +538,21 @@ async function init() {
 
     onStartExpedition(regionId, squadUids, hours) {
       const s = StateManager.state;
-      if (s.expedition || squadUids.length === 0) return;
-      const squad = s.followers.filter(f => squadUids.includes(f.uid));
-      const hasScout = squad.some(f => f.classId === 'scout');
-      const speedMult = hasScout ? 0.90 : 1.0;
+      if (s.expedition) return;
+      const now = Date.now();
+      const squad = s.followers.filter(f =>
+        squadUids.includes(f.uid) && !f.onExpedition && !WorldSystems.isFollowerInjured(f, now));
+      if (squad.length === 0) { UI.showToast('Escale ao menos um seguidor saudável.'); return; }
+      if (!GameConfig.expeditionRegions.some(r => r.id === regionId)) return;
 
+      const d = WorldSystems.getExpeditionDurations(hours, squad);
       squad.forEach(f => { f.onExpedition = true; });
       s.expedition = {
         regionId,
         squadUids: squad.map(f => f.uid),
-        startTime: Date.now(),
-        durationSec: Math.floor(hours * 3600 * speedMult)
+        startTime: now,
+        durationSec: d.durationSec,
+        baseDurationSec: d.nominalSec
       };
       UI.selectedSquad.clear();
       StateManager.save();
@@ -115,37 +563,47 @@ async function init() {
     onClaimExpedition() {
       const s = StateManager.state;
       if (!s.expedition) return;
-      const elapsed = Math.floor((Date.now() - s.expedition.startTime) / 1000);
-      if (elapsed < s.expedition.durationSec) {
-        UI.showToast('A expedição ainda está em andamento.');
-        return;
-      }
+      const now = Date.now();
+      const elapsed = Math.floor((now - s.expedition.startTime) / 1000);
+      if (elapsed < s.expedition.durationSec) { UI.showToast('A expedição ainda está em andamento.'); return; }
+
       const squad = s.followers.filter(f => s.expedition.squadUids.includes(f.uid));
       const rewards = WorldSystems.resolveExpeditionRewards(s.expedition, squad, s);
       squad.forEach(f => { f.onExpedition = false; });
 
       s.materials.scrap += rewards.scrap;
       s.materials.lunarShards += rewards.lunarShards;
-      grantXp(rewards.xp);
+      const lv = grantXp(rewards.xp);
       if (rewards.foundRune) s.runes.push(rewards.foundRune);
       s.lifetime.expeditionsCompleted += 1;
-      s.expedition = null;
 
+      let injuryText = '';
+      if (rewards.injured) {
+        const victim = s.followers.find(f => f.uid === rewards.injured.uid);
+        if (victim) victim.injuredUntil = now + rewards.injured.sec * 1000;
+        injuryText = ` ${rewards.injured.name} voltou ferido(a) e se recupera por ${Math.ceil(rewards.injured.sec / 60)} min.`;
+      }
+      s.expedition = null;
+      Game.notified.expKey = null;
+
+      FX.play(rewards.foundRune ? 'drop' : 'coin');
+      if (lv.gained > 0) FX.play('levelup');
+      checkAchievements();
       StateManager.save();
       refreshUI();
-      UI.showToast(`Expedição concluída: +${rewards.scrap} Sucata, +${rewards.lunarShards} Frag. Lunares${rewards.foundRune ? ` e ${rewards.foundRune.name}!` : '!'}`);
+      UI.showToast(`${rewards.regionName}: +${rewards.scrap} Sucata, +${rewards.lunarShards} Frag. Lunares${rewards.foundRune ? `, ${rewards.foundRune.name}` : ''}!${injuryText}`);
     },
 
+    // ---------------- combate
     onHuntTarget(target) {
       const s = StateManager.state;
       const cost = GameConfig.curves.huntEnergyCost;
       if (s.currentEnergy < cost || s.activity.type !== 'idle') return;
-      s.currentEnergy -= cost;
-      runCombat(target);
+      startBattle(target, {}, () => { s.currentEnergy -= cost; });
     },
 
     onRefreshTargets() {
-      huntTargets = Generators.generateHuntTargets(StateManager.state.level);
+      Game.huntTargets = Generators.generateHuntTargets(StateManager.state.level);
       refreshUI();
     },
 
@@ -153,17 +611,25 @@ async function init() {
       const s = StateManager.state;
       const cost = GameConfig.curves.huntEnergyCost;
       if (s.currentEnergy < cost || s.activity.type !== 'idle') return;
-      let runs = 0;
-      const combinedLogs = [];
-      while (s.currentEnergy >= cost && runs < GameConfig.curves.autoHuntMaxRuns && s.currentHp > 1) {
+      if (UI.isCombatBusy()) { UI.showToast('Combate em andamento.'); return; }
+      const maxHp = () => Formulas.getCombatProfile(Formulas.getEffectiveStats(s), s.level, s).maxHp;
+
+      let runs = 0, wins = 0, levelUps = 0;
+      const frames = [];
+      while (s.currentEnergy >= cost && runs < GameConfig.curves.autoHuntMaxRuns && s.currentHp > maxHp() * 0.3) {
         s.currentEnergy -= cost;
-        const target = huntTargets[0] || Generators.generateHuntTargets(s.level)[0];
+        const target = Game.huntTargets[0] || Generators.generateHuntTargets(s.level)[0];
         const res = executeSingleBattle(target);
-        combinedLogs.push(...res.logs);
+        if (runs > 0) frames.push({ html: `<span class="log-lore">— caçada ${runs + 1} —</span>`, kind: 'lore' });
+        frames.push(...res.frames);
+        levelUps += res.levelUps;
         runs++;
-        if (!res.won) break;
+        if (res.won) wins++; else break;
       }
-      UI.renderCombatLog(combinedLogs);
+      UI.showCombatFrames(frames);
+      FX.play(wins > 0 ? 'win' : 'lose');
+      if (levelUps > 0) { UI.showToast(`Nível ${s.level}! HP e Energia restaurados.`); FX.play('levelup'); }
+      checkAchievements();
       StateManager.save();
       refreshUI();
     },
@@ -174,60 +640,69 @@ async function init() {
       const nowSec = Math.floor(Date.now() / 1000);
       if (s.currentEnergy < cost || s.activity.type !== 'idle') return;
       if (nowSec < s.lastBossAttempt + GameConfig.curves.bossCooldownSec) return;
-      s.currentEnergy -= cost;
-      s.lastBossAttempt = nowSec;
-      runCombat(currentBoss, true);
+      startBattle(Game.currentBoss, { milestoneBoss: true }, () => {
+        s.currentEnergy -= cost;
+        s.lastBossAttempt = nowSec;
+      });
     },
 
     onFightAbyss() {
       const s = StateManager.state;
       if (s.activity.type !== 'idle') return;
-      const enemy = AbyssEngine.generateFloorEnemy(s.abyss.floor);
-      runCombat(enemy, false, true);
+      startBattle(AbyssEngine.generateFloorEnemy(s.abyss.floor), { abyss: true });
+    },
+
+    onAbyssNav(delta) {
+      WorldSystems.stepAbyssFloor(StateManager.state.abyss, delta);
+      StateManager.save(false);
+      refreshUI();
     },
 
     onClaimQuest(idx) {
       const s = StateManager.state;
       const q = s.quests[idx];
       if (!q || q.progress < q.target) return;
-      s.gold += q.rewardGold;
-      s.lifetime.totalGoldEarned += q.rewardGold;
-      grantXp(q.rewardXp);
-      const fresh = Generators.generateQuests(s.level);
-      s.quests[idx] = fresh[idx % fresh.length];
+      addGold(q.rewardGold);
+      const lv = grantXp(q.rewardXp);
+      const fresh = Generators.generateQuests(s.level).find(f => f.type === q.type);
+      if (fresh) s.quests[idx] = fresh;
+      FX.play('coin');
+      if (lv.gained > 0) FX.play('levelup');
+      checkAchievements();
       StateManager.save();
       refreshUI();
       UI.showToast('Recompensa de missão coletada!');
     },
 
+    // ---------------- loja & bolsa
     onBuyItem(idx) {
       const s = StateManager.state;
       const item = s.shopStock[idx];
       if (!item || s.gold < item.price) return;
+      if (WorldSystems.isBagFull(s)) { UI.showToast('Bolsa cheia! Venda ou sucate algo antes.'); return; }
       s.gold -= item.price;
-      s.inventory.push({
-        ...item,
-        uid: `inv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
-      });
-      if (item.type !== 'consumable') {
-        s.shopStock.splice(idx, 1);
-      }
+      s.inventory.push({ ...item, uid: `inv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}` });
+      if (item.type !== 'consumable') s.shopStock.splice(idx, 1);
+      FX.play('coin');
       StateManager.save();
       refreshUI();
       UI.showToast(`${item.name} adicionado à Bolsa!`);
     },
 
-    onSellItem(idx) {
+    onSellItem(uid) {
       const s = StateManager.state;
+      const idx = findInvIdx(uid);
+      if (idx < 0) return;
       const item = s.inventory[idx];
-      if (!item) return;
       const sellPrice = WorldSystems.getItemSellValue(item);
-      s.gold += sellPrice;
-      s.lifetime.totalGoldEarned += sellPrice;
+      const runes = releaseRunes(item);
+      addGold(sellPrice);
       s.inventory.splice(idx, 1);
+      FX.play('coin');
+      checkAchievements();
       StateManager.save();
       refreshUI();
-      UI.showToast(`${item.name} vendido por +${SafeMath.formatNumber(sellPrice)} Ouro!`);
+      UI.showToast(`${item.name} vendido por +${SafeMath.formatNumber(sellPrice)} Ouro!${runes ? ` (${runes} runa(s) devolvida(s))` : ''}`);
     },
 
     onRefreshShop() {
@@ -239,17 +714,23 @@ async function init() {
       refreshUI();
     },
 
-    onUseConsumable(idx) {
+    onUseConsumable(uid) {
       const s = StateManager.state;
+      const idx = findInvIdx(uid);
+      if (idx < 0) return;
       const item = s.inventory[idx];
-      if (!item || item.type !== 'consumable') return;
+      if (item.type !== 'consumable') return;
+      if (item.effect === 'heal_hp' && s.challenges?.active === 'blood_thirst') {
+        UI.showToast('A Maldição da Sede proíbe qualquer cura!');
+        return;
+      }
       const combat = Formulas.getCombatProfile(Formulas.getEffectiveStats(s), s.level, s);
-      const maxEnergy = Formulas.getMaxEnergy(s);
-
       if (item.effect === 'heal_hp') {
         s.currentHp = Math.min(combat.maxHp, s.currentHp + Math.ceil(combat.maxHp * item.amountPct));
+        FX.play('heal');
       } else if (item.effect === 'restore_energy') {
-        s.currentEnergy = Math.min(maxEnergy, s.currentEnergy + item.amountFlat);
+        s.currentEnergy = Math.min(Formulas.getMaxEnergy(s), s.currentEnergy + item.amountFlat);
+        FX.play('heal');
       }
       s.inventory.splice(idx, 1);
       StateManager.save();
@@ -257,10 +738,12 @@ async function init() {
       UI.showToast(`${item.name} utilizado!`);
     },
 
-    onEquipItem(idx) {
+    onEquipItem(uid) {
       const s = StateManager.state;
+      const idx = findInvIdx(uid);
+      if (idx < 0) return;
       const item = s.inventory[idx];
-      if (!item || item.type === 'consumable') return;
+      if (item.type === 'consumable') return;
       if (s.challenges?.active === 'bare_hands' && (item.slot === 'weapon' || item.slot === 'relic')) {
         UI.showToast('Bloqueado pelo desafio Mãos Nuas!');
         return;
@@ -270,6 +753,7 @@ async function init() {
       s.inventory.splice(idx, 1);
       if (previous) s.inventory.push(previous);
       clampResources();
+      FX.play('click');
       StateManager.save();
       refreshUI();
       UI.triggerPulse('equipped-slots');
@@ -280,6 +764,7 @@ async function init() {
       const s = StateManager.state;
       const item = s.equipment[slot];
       if (!item) return;
+      if (WorldSystems.isBagFull(s)) { UI.showToast('Bolsa cheia! Libere espaço antes de remover o item.'); return; }
       s.equipment[slot] = null;
       s.inventory.push(item);
       clampResources();
@@ -289,18 +774,46 @@ async function init() {
       UI.showToast(`${item.name} removido e guardado na Bolsa.`);
     },
 
-    onSalvageItem(idx) {
+    onSalvageItem(uid) {
       const s = StateManager.state;
+      const idx = findInvIdx(uid);
+      if (idx < 0) return;
       const item = s.inventory[idx];
-      if (!item || item.type === 'consumable') return;
+      if (item.type === 'consumable') return;
       const scrap = WorldSystems.getSalvageValue(item);
+      const runes = releaseRunes(item);
       s.materials.scrap += scrap;
       s.inventory.splice(idx, 1);
+      FX.play('click');
       StateManager.save();
       refreshUI();
-      UI.showToast(`Item sucatado: +${scrap} Sucata Arcana!`);
+      UI.showToast(`Item sucatado: +${scrap} Sucata Arcana!${runes ? ` (${runes} runa(s) devolvida(s))` : ''}`);
     },
 
+    /** Sucata em massa; preserva o que seria melhora sobre o equipado. */
+    onSalvageBulk(maxRarity) {
+      const s = StateManager.state;
+      const allowed = maxRarity === 'uncommon' ? ['common', 'uncommon'] : ['common'];
+      let count = 0, scrap = 0, kept = 0;
+      s.inventory = s.inventory.filter(item => {
+        if (item.type !== 'equipment' || !allowed.includes(item.rarity)) return true;
+        const cmp = WorldSystems.compareItemWithEquipped(item, s.equipment[item.slot]);
+        if (cmp.totalScoreDelta > 0) { kept++; return true; }
+        scrap += WorldSystems.getSalvageValue(item);
+        releaseRunes(item);
+        count++;
+        return false;
+      });
+      s.materials.scrap += scrap;
+      if (count > 0) FX.play('click');
+      StateManager.save();
+      refreshUI();
+      UI.showToast(count > 0
+        ? `${count} item(ns) sucatado(s): +${scrap} Sucata.${kept ? ` ${kept} melhor(es) que o equipado foram preservados.` : ''}`
+        : (kept ? `Nenhum sucatado: ${kept} item(ns) seriam melhoria.` : 'Nada para sucatar.'));
+    },
+
+    // ---------------- forja & runas
     onForgeUpgrade(slot) {
       const s = StateManager.state;
       const item = s.equipment[slot];
@@ -311,24 +824,42 @@ async function init() {
       s.gold -= cost.gold;
       item.upgradeLevel = (item.upgradeLevel || 0) + 1;
       clampResources();
+      FX.play('hit');
       StateManager.save();
       refreshUI();
       UI.showToast(`${item.name} aprimorado para +${item.upgradeLevel}!`);
     },
 
-    onSocketRune(slot) {
+    onTemperItem(slot) {
       const s = StateManager.state;
       const item = s.equipment[slot];
-      if (!item || s.runes.length === 0) return;
-      const maxSlots = WorldSystems.getItemRuneSlots(item, s);
-      item.runes = item.runes || [];
-      if (item.runes.length >= maxSlots) return;
-      const rune = s.runes.shift();
-      item.runes.push(rune.id);
+      if (!item) return;
+      const cost = WorldSystems.getTemperCost(item);
+      if (cost === null || s.materials.lunarShards < cost) return;
+      s.materials.lunarShards -= cost;
+      item.temper = (item.temper || 0) + 1;
       clampResources();
+      FX.play('skill');
       StateManager.save();
       refreshUI();
-      UI.showToast(`${rune.name} encaixada!`);
+      UI.showToast(`${item.name} temperado pela lua (Têmpera ${item.temper}/${GameConfig.curves.temperCosts.length})!`);
+    },
+
+    onSocketRune(slot, runeUid) {
+      const s = StateManager.state;
+      const item = s.equipment[slot];
+      const rIdx = s.runes.findIndex(r => r.uid === runeUid);
+      if (!item || rIdx < 0) return;
+      const maxSlots = WorldSystems.getItemRuneSlots(item, s);
+      item.runes = item.runes || [];
+      if (item.runes.length >= maxSlots) { UI.showToast('Este item não tem mais soquetes livres.'); return; }
+      const [rune] = s.runes.splice(rIdx, 1);
+      item.runes.push(rune.id);
+      clampResources();
+      FX.play('skill');
+      StateManager.save();
+      refreshUI();
+      UI.showToast(`${rune.name} encaixada em ${item.name}!`);
     },
 
     onUnsocketRune(slot, runeIdx) {
@@ -336,13 +867,14 @@ async function init() {
       const item = s.equipment[slot];
       if (!item?.runes?.[runeIdx]) return;
       const [removedId] = item.runes.splice(runeIdx, 1);
-      const meta = GameConfig.runeCatalog.find(r => r.id === removedId);
-      if (meta) s.runes.push({ ...meta, uid: `rune_${Date.now()}` });
+      const rune = WorldSystems.createRune(removedId);
+      if (rune) s.runes.push(rune);
       clampResources();
       StateManager.save();
       refreshUI();
     },
 
+    // ---------------- prestígio & desafios
     onBuyPrestigeUpgrade(upgId) {
       const s = StateManager.state;
       const cfg = GameConfig.prestige.upgrades[upgId];
@@ -354,23 +886,47 @@ async function init() {
       s.prestige.essence -= cost;
       s.prestige.upgrades[upgId] = lvl + 1;
       clampResources();
+      FX.play('skill');
       StateManager.save();
       refreshUI();
       UI.showToast(`${cfg.name} aprimorado para o Nível ${lvl + 1}!`);
     },
 
-    onAwaken() {
+    async onAwaken() {
       const s = StateManager.state;
       if (s.level < GameConfig.prestige.minLevelRequired) return;
       const gain = Formulas.calculatePrestigeGain(s);
+      const warnChallenge = s.challenges?.active
+        ? '<p class="dialog-warn">Despertar agora <strong>abandona o Desafio de Sangue</strong> em andamento.</p>' : '';
+      const warnExp = s.expedition ? '<p class="dialog-warn">A expedição em andamento será perdida.</p>' : '';
+      const ok = await UI.confirm({
+        title: 'Despertar Ancestral',
+        html: `<p>Você receberá <strong>+${SafeMath.formatNumber(gain)} Essências</strong>.</p>
+               <p>Reinicia: nível, ouro, atributos, equipamentos, bolsa, esconderijo e Abismo.</p>
+               <p>Permanece: essências e dons, bestiário, conquistas, clã, runas soltas e Fragmentos Lunares.</p>${warnChallenge}${warnExp}`,
+        okLabel: 'Despertar', danger: true
+      });
+      if (!ok) return;
       performPrestigeReset(gain, null);
+      FX.play('levelup');
       UI.showToast(`Despertar concluído! +${SafeMath.formatNumber(gain)} Essências!`);
     },
 
-    onStartChallenge(challengeId) {
-      const gain = StateManager.state.level >= GameConfig.prestige.minLevelRequired
-        ? Formulas.calculatePrestigeGain(StateManager.state)
-        : 0;
+    async onStartChallenge(challengeId) {
+      const s = StateManager.state;
+      const ch = GameConfig.prestige.challenges[challengeId];
+      if (!ch) return;
+      const gain = s.level >= GameConfig.prestige.minLevelRequired ? Formulas.calculatePrestigeGain(s) : 0;
+      const replacing = s.challenges?.active ? '<p class="dialog-warn">O desafio atual será <strong>abandonado</strong>.</p>' : '';
+      const ok = await UI.confirm({
+        title: `Iniciar: ${ch.name}`,
+        html: `<p><strong>Restrição:</strong> ${escapeHtml(ch.restrictionDesc)}</p>
+               <p><strong>Meta:</strong> ${escapeHtml(ch.goalDesc)}</p>
+               <p><strong>Recompensa:</strong> ${escapeHtml(ch.rewardDesc)}</p>
+               <p>${gain > 0 ? `Você receberá <strong>+${SafeMath.formatNumber(gain)} Essências</strong> e o ciclo reinicia.` : 'O ciclo reinicia <strong>sem Essências</strong> (nível abaixo do mínimo).'}</p>${replacing}`,
+        okLabel: 'Aceitar o desafio', danger: true
+      });
+      if (!ok) return;
       performPrestigeReset(gain, challengeId);
       UI.showToast('Novo ciclo iniciado sob Desafio de Sangue!');
     },
@@ -378,309 +934,210 @@ async function init() {
     onCompleteChallenge() {
       const s = StateManager.state;
       const chId = s.challenges?.active;
-      if (!chId) return;
+      const ch = GameConfig.prestige.challenges[chId];
+      if (!ch) return;
+      // Revalida a meta (a UI sozinha não basta).
+      if (s.level < ch.targetLevel || Formulas.getClearedFloors(s) < ch.targetAbyss) {
+        UI.showToast('A meta do desafio ainda não foi cumprida.');
+        return;
+      }
       s.challenges.completed[chId] = true;
       s.challenges.active = null;
+      FX.play('levelup');
       StateManager.save();
       refreshUI();
       UI.showToast('Desafio de Sangue concluído! Bônus permanente desbloqueado.');
     },
 
-    // Callbacks Supabase Cloud Sync
+    // ---------------- nuvem (Supabase)
     async onCloudLogin(email, password) {
+      if (!email || !password) { UI.showToast('Informe e-mail e senha.'); return; }
       try {
         await CloudSync.signIn(email, password);
         UI.showToast('Conectado à nuvem!');
-        const remote = await CloudSync.pullSave();
-        if (remote?.save_data && confirm('Save encontrado na nuvem! Deseja carregar o save da nuvem agora?')) {
-          StateManager.state = StateManager.migrateAndSanitize(remote.save_data);
-          StateManager.lastCloudSyncAt = remote.updated_at;
-          StateManager.save(false);
-          document.getElementById('faction-screen').classList.add('hidden');
-          callbacks.onAfterImport();
-        } else if (StateManager.state.created) {
-          const ts = await CloudSync.pushSave(StateManager.state);
-          StateManager.lastCloudSyncAt = ts;
-        }
-        refreshUI();
+        UI.renderTabIfActive('tab-settings');
+        await reconcileWithCloud();
       } catch (e) {
-        UI.showToast(`Erro no login: ${e.message}`);
+        UI.showToast(`Erro no login: ${cloudErrorText(e)}`);
+      }
+    },
+
+    /** Login a partir da tela de criação de personagem (aparelho novo). */
+    async onOnboardLogin(email, password) {
+      if (!email || !password) { UI.setOnboardMsg('Informe e-mail e senha.'); return; }
+      UI.setOnboardMsg('Conectando…');
+      try {
+        await CloudSync.signIn(email, password);
+        const row = await CloudSync.pullSave();
+        if (!row?.save_data) {
+          UI.setOnboardMsg('Conectado, mas não há herói salvo nesta conta. Crie um novo abaixo — ele será salvo na nuvem.');
+          return;
+        }
+        UI.setOnboardMsg('');
+        await adoptRemote(row, CloudSync.user.id, true);
+      } catch (e) {
+        UI.setOnboardMsg(`Erro: ${cloudErrorText(e)}`);
       }
     },
 
     async onCloudRegister(email, password) {
+      if (!email || !password) { UI.showToast('Informe e-mail e senha.'); return; }
       try {
         await CloudSync.signUp(email, password);
         UI.showToast('Conta criada! Verifique seu e-mail se a confirmação estiver ativa.');
-        refreshUI();
+        UI.renderTabIfActive('tab-settings');
       } catch (e) {
-        UI.showToast(`Erro ao cadastrar: ${e.message}`);
+        UI.showToast(`Erro ao cadastrar: ${cloudErrorText(e)}`);
       }
     },
 
     async onCloudPush() {
       try {
-        const ts = await CloudSync.pushSave(StateManager.state);
-        StateManager.lastCloudSyncAt = ts;
-        refreshUI();
+        if (!StateManager.state.created) { UI.showToast('Crie um herói antes de enviar.'); return; }
+        const meta = await CloudSync.pullMeta();
+        if (detectDrift({ state: StateManager.state, userId: CloudSync.user.id, deviceId: StateManager.getDeviceId(), meta })) {
+          await reconcileWithCloud();
+          return;
+        }
+        await StateManager.forcePush();
+        UI.renderTabIfActive('tab-settings');
         UI.showToast('Progresso salvo na nuvem!');
       } catch (e) {
-        UI.showToast(`Erro ao enviar: ${e.message}`);
+        UI.showToast(`Erro ao enviar: ${cloudErrorText(e)}`);
       }
     },
 
     async onCloudPull() {
       try {
-        const remote = await CloudSync.pullSave();
-        if (!remote?.save_data) {
-          UI.showToast('Nenhum save encontrado na nuvem.');
-          return;
-        }
-        if (!confirm('Sobrescrever o progresso local pelo save da nuvem?')) return;
-        StateManager.state = StateManager.migrateAndSanitize(remote.save_data);
-        StateManager.lastCloudSyncAt = remote.updated_at;
-        StateManager.save(false);
-        document.getElementById('faction-screen').classList.add('hidden');
-        callbacks.onAfterImport();
-        UI.showToast('Save baixado da nuvem!');
+        const row = await CloudSync.pullSave();
+        if (!row?.save_data) { UI.showToast('Nenhum save encontrado na nuvem.'); return; }
+        const R = summarizeSave(row.save_data);
+        const L = summarizeSave(StateManager.state);
+        const ok = await UI.confirm({
+          title: 'Baixar da nuvem?',
+          html: `<p>O progresso <strong>deste aparelho</strong> (${escapeHtml(L.name)}, Nv ${L.level}) será substituído por <strong>${escapeHtml(R.name)}, Nv ${R.level}</strong> da nuvem.</p>`,
+          okLabel: 'Substituir progresso local', danger: true
+        });
+        if (!ok) return;
+        await adoptRemote(row, CloudSync.user.id);
       } catch (e) {
-        UI.showToast(`Erro ao baixar: ${e.message}`);
+        UI.showToast(`Erro ao baixar: ${cloudErrorText(e)}`);
       }
+    },
+
+    async onCloudResume() {
+      StateManager.cloudPaused = false;
+      await reconcileWithCloud();
     },
 
     async onCloudLogout() {
       try {
+        try { await StateManager.flushCloud({ force: true }); } catch { /* melhor esforço */ }
         await CloudSync.signOut();
-        refreshUI();
-        UI.showToast('Desconectado da nuvem.');
+        StateManager.cloudPaused = false;
+        UI.renderTabIfActive('tab-settings');
+        UI.showToast('Desconectado da nuvem. Seu progresso local continua aqui.');
       } catch (e) {
-        UI.showToast(`Erro ao sair: ${e.message}`);
+        UI.showToast(`Erro ao sair: ${cloudErrorText(e)}`);
       }
     },
 
+    // ---------------- backup, testes, reset
     onAfterImport() {
-      huntTargets = Generators.generateHuntTargets(StateManager.state.level);
-      currentBoss = Generators.generateMilestoneBoss(StateManager.state.bossesDefeated);
-      UI.applyFactionTheme(StateManager.state.faction);
-      refreshUI();
+      const s = StateManager.state;
+      UI.selectedSquad.clear();
+      Game.notified = { work: false, expKey: null };
+      bootGame();
+      UI.applyFactionTheme(s.faction);
     },
 
     onRunTests() {
       const out = document.getElementById('diagnostics-output');
       const results = Diagnostics.runAll();
+      const okCount = results.filter(r => r.pass).length;
       out.innerHTML = results.map(r =>
-        `<div style="color:${r.pass ? 'var(--success)' : 'var(--danger)'}">${r.pass ? '[OK]' : '[FALHA]'} ${r.label}</div>`
-      ).join('');
+        `<div style="color:${r.pass ? 'var(--success)' : 'var(--danger)'}">${r.pass ? '[OK]' : '[FALHA]'} ${escapeHtml(r.label)}</div>`
+      ).join('') + `<div style="margin-top:6px; font-weight:700;">${okCount}/${results.length} testes passaram</div>`;
     },
 
-    onResetGame() {
-      if (!confirm('Apagar todo o progresso permanentemente?')) return;
+    async onResetGame() {
+      const loggedIn = Boolean(CloudSync.user);
+      const choice = await UI.dialog({
+        title: 'Apagar todo o progresso?',
+        html: `<p>Isto apaga o herói deste aparelho <strong>permanentemente</strong>.</p>${loggedIn ? '<p>Você está conectado: escolha se o save da nuvem também deve ser apagado.</p>' : ''}`,
+        buttons: [
+          { label: 'Cancelar', value: 'cancel' },
+          { label: 'Apagar só neste aparelho', value: 'local', variant: 'danger' },
+          ...(loggedIn ? [{ label: 'Apagar aparelho e nuvem', value: 'both', variant: 'danger' }] : [])
+        ],
+        dismissValue: 'cancel'
+      });
+      if (choice === 'cancel') return;
+      if (choice === 'both') {
+        try {
+          await CloudSync.deleteSave();
+        } catch (e) {
+          UI.showToast(`Não foi possível apagar a nuvem: ${cloudErrorText(e)}`);
+          return;
+        }
+      }
       StateManager.resetAll();
       location.reload();
     }
   };
-
-  UI.bindGlobalEvents(callbacks);
-
-  await CloudSync.init(() => {
-    refreshUI(callbacks);
-  });
-
-  if (!hasSave || !state.created) {
-    document.getElementById('faction-screen').classList.remove('hidden');
-  } else {
-    bootGame(callbacks);
-  }
-
-  function bootGame(cb = callbacks) {
-    const s = StateManager.state;
-    UI.applyFactionTheme(s.faction);
-    huntTargets = Generators.generateHuntTargets(s.level);
-    currentBoss = Generators.generateMilestoneBoss(s.bossesDefeated);
-    processOfflineProgress();
-    refreshUI(cb);
-
-    setInterval(() => {
-      tickLoop();
-      refreshUI(cb);
-    }, 1000);
-  }
-
-  function refreshUI(cb = callbacks) {
-    UI.renderAll(cb, huntTargets, currentBoss, calculateWorkAccrued);
-  }
 }
 
-function executeSingleBattle(enemy, isMilestoneBoss = false, isAbyss = false) {
+// ============================================================================
+// BOOT
+// ============================================================================
+function seedAchievementTiers() {
   const s = StateManager.state;
-  const res = CombatEngine.simulateBattle(s, enemy);
-  s.currentHp = res.remainingHp;
-  s.lifetime.critsLanded += res.critsLanded;
+  if (!s.flags.achTiers) s.flags.achTiers = Formulas.getAchievementTiers(s.lifetime);
+}
 
-  s.quests.forEach(q => {
-    if (q.type === 'crits') q.progress += res.critsLanded;
-  });
+/** Idempotente: pode ser chamado de novo após importar/baixar da nuvem. */
+function bootGame() {
+  const s = StateManager.state;
+  UI.hideFactionScreen();
+  UI.applyFactionTheme(s.faction);
+  Game.huntTargets = Generators.generateHuntTargets(s.level);
+  Game.currentBoss = Generators.generateMilestoneBoss(s.bossesDefeated);
+  seedAchievementTiers();
+  clampResources();
+  processOfflineProgress();
 
-  if (res.won) {
-    s.gold += res.rewardGold;
-    s.lifetime.totalGoldEarned += res.rewardGold;
-    s.lifetime.totalKills += 1;
-    s.materials.scrap += res.rewardScrap;
-    grantXp(res.rewardXp);
+  if (!Game.booted) {
+    Game.booted = true;
+    Game.tickTimer = setInterval(safeTick, 1000);
+  }
+  refreshUI();
+}
 
-    s.quests.forEach(q => {
-      if (q.type === 'kills') q.progress += 1;
-    });
+function init() {
+  FX.load();
+  const hasSave = StateManager.load();
+  callbacks = buildCallbacks();
+  UI.bind(callbacks, Game);
+  StateManager.onCloudConflict = () => { reconcileWithCloud(); };
+  registerServiceWorker();
 
-    if (res.droppedItem) s.inventory.push(res.droppedItem);
+  if (hasSave && StateManager.state.created) bootGame();
+  else UI.showFactionScreen();
 
-    if (isMilestoneBoss) {
-      s.bossesDefeated += 1;
-      currentBoss = Generators.generateMilestoneBoss(s.bossesDefeated);
+  // A nuvem nunca bloqueia o jogo: inicia em segundo plano.
+  initCloud();
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      if (StateManager.state?.created) StateManager.save(false);
+      StateManager.flushCloud({ force: true });
+    } else {
+      checkCloudDrift();
     }
-
-    if (isAbyss) {
-      if (enemy.speciesId) {
-        s.bestiary[enemy.speciesId] = (s.bestiary[enemy.speciesId] || 0) + 1;
-      }
-      s.abyss.floor += 1;
-      s.abyss.maxFloor = Math.max(s.abyss.maxFloor, s.abyss.floor);
-      s.lifetime.maxAbyssFloor = Math.max(s.lifetime.maxAbyssFloor, s.abyss.maxFloor);
-    }
-  } else {
-    grantXp(res.rewardXp);
-  }
-
-  return res;
-}
-
-function runCombat(enemy, isMilestoneBoss = false, isAbyss = false) {
-  const res = executeSingleBattle(enemy, isMilestoneBoss, isAbyss);
-  UI.renderCombatLog(res.logs);
-  StateManager.save();
-  UI.renderAll(null, huntTargets, currentBoss, calculateWorkAccrued);
-}
-
-function grantXp(amount) {
-  const s = StateManager.state;
-  s.xp += SafeMath.int(amount, 0);
-  let leveled = false;
-  while (s.xp >= Formulas.xpToNextLevel(s.level)) {
-    s.xp -= Formulas.xpToNextLevel(s.level);
-    s.level += 1;
-    leveled = true;
-  }
-  if (leveled) {
-    const profile = Formulas.getCombatProfile(Formulas.getEffectiveStats(s), s.level, s);
-    s.currentHp = profile.maxHp;
-    s.currentEnergy = Formulas.getMaxEnergy(s);
-    huntTargets = Generators.generateHuntTargets(s.level);
-    UI.triggerPulse('ui-name');
-  }
-}
-
-function calculateWorkAccrued(nowMs) {
-  const s = StateManager.state;
-  const elapsedSec = Math.max(0, Math.floor((nowMs - s.activity.startTime) / 1000));
-  const dur = s.activity.durationSec;
-  const effectiveSec = dur > 0 ? Math.min(elapsedSec, dur) : elapsedSec;
-  const rates = Formulas.getWorkHourlyRates(s);
-  const progressPct = dur > 0 ? Math.min(100, (effectiveSec / dur) * 100) : 100;
-
-  return {
-    elapsedSec,
-    effectiveSec,
-    isFinished: dur > 0 && elapsedSec >= dur,
-    progressPct,
-    gold: SafeMath.int((effectiveSec / 3600) * rates.goldPerHour, 0),
-    xp: SafeMath.int((effectiveSec / 3600) * rates.xpPerHour, 0)
-  };
-}
-
-function tickLoop() {
-  const s = StateManager.state;
-  if (!s?.created) return;
-  const now = Date.now();
-  const dtSec = Math.max(0, (now - s.lastTickTime) / 1000);
-  s.lastTickTime = now;
-
-  const profile = Formulas.getCombatProfile(Formulas.getEffectiveStats(s), s.level, s);
-  const maxEnergy = Formulas.getMaxEnergy(s);
-  const regenMult = s.challenges?.completed?.blood_thirst ? 2.0 : 1.0;
-
-  s.currentHp = Math.min(profile.maxHp, s.currentHp + (profile.maxHp * GameConfig.curves.hpRegenPctPerMin * regenMult * (dtSec / 60)));
-  s.currentEnergy = Math.min(maxEnergy, s.currentEnergy + (GameConfig.curves.energyRegenPerMin * (dtSec / 60)));
-
-  const passivePerSec = Formulas.getPassiveGoldPerHour(s) / 3600;
-  if (passivePerSec > 0) {
-    const gained = passivePerSec * dtSec;
-    s.gold += gained;
-    s.lifetime.totalGoldEarned += gained;
-  }
-
-  if (Math.floor(now / 1000) % 10 === 0) {
-    StateManager.save();
-  }
-}
-
-function processOfflineProgress() {
-  const s = StateManager.state;
-  const now = Date.now();
-  const rawElapsedSec = Math.max(0, Math.floor((now - s.lastTickTime) / 1000));
-  s.lastTickTime = now;
-
-  if (rawElapsedSec < 60) return;
-  const offlineSec = Math.min(rawElapsedSec, GameConfig.maxOfflineSeconds);
-  const passiveGold = SafeMath.int((offlineSec / 3600) * Formulas.getPassiveGoldPerHour(s), 0);
-
-  const profile = Formulas.getCombatProfile(Formulas.getEffectiveStats(s), s.level, s);
-  const maxEnergy = Formulas.getMaxEnergy(s);
-  s.currentHp = Math.min(profile.maxHp, s.currentHp + (profile.maxHp * GameConfig.curves.hpRegenPctPerMin * (offlineSec / 60)));
-  s.currentEnergy = Math.min(maxEnergy, s.currentEnergy + (GameConfig.curves.energyRegenPerMin * (offlineSec / 60)));
-
-  if (passiveGold > 0) {
-    s.gold += passiveGold;
-    s.lifetime.totalGoldEarned += passiveGold;
-  }
-
-  const mins = Math.floor(offlineSec / 60);
-  UI.showOfflineModal(
-    `Você esteve ausente por <strong>${mins} min</strong>.<br>` +
-    `Renda passiva da Cripta: <strong>+${SafeMath.formatNumber(passiveGold)} Ouro</strong>.<br>` +
-    `Vitalidade e Energia foram restauradas.`
-  );
-  StateManager.save();
-}
-
-function clampResources() {
-  const s = StateManager.state;
-  const profile = Formulas.getCombatProfile(Formulas.getEffectiveStats(s), s.level, s);
-  s.currentHp = Math.min(profile.maxHp, Math.max(1, Math.floor(s.currentHp)));
-  s.currentEnergy = Math.min(Formulas.getMaxEnergy(s), s.currentEnergy);
-}
-
-function performPrestigeReset(essenceGain, challengeId) {
-  const old = StateManager.state;
-  const fresh = StateManager.createDefaultState(old.name, old.faction);
-  fresh.prestige = {
-    ...old.prestige,
-    count: old.prestige.count + (essenceGain > 0 ? 1 : 0),
-    essence: old.prestige.essence + essenceGain
-  };
-  fresh.gold = 120 + (fresh.prestige.count * GameConfig.prestige.startingGoldPerAwakening);
-  fresh.challenges = {
-    active: challengeId,
-    completed: { ...old.challenges.completed }
-  };
-  fresh.bestiary = { ...old.bestiary };
-  fresh.lifetime = { ...old.lifetime };
-  fresh.followers = old.followers.map(f => ({ ...f, onExpedition: false }));
-
-  StateManager.state = fresh;
-  huntTargets = Generators.generateHuntTargets(1);
-  currentBoss = Generators.generateMilestoneBoss(0);
-  StateManager.save();
-  UI.renderAll(null, huntTargets, currentBoss, calculateWorkAccrued);
+  });
+  window.addEventListener('pagehide', () => {
+    if (StateManager.state?.created) StateManager.save(false);
+  });
 }
 
 init();

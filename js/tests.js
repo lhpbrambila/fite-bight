@@ -1,35 +1,284 @@
+/**
+ * ============================================================================
+ * TESTS.JS — DIAGNÓSTICOS DE FÓRMULAS, REGRAS E SEGURANÇA (roda no navegador e no Node)
+ * ============================================================================
+ */
+import { GameConfig } from './config.js';
 import { Formulas } from './formulas.js';
 import { AbyssEngine } from './abyss.js';
 import { CombatEngine } from './combat.js';
 import { WorldSystems } from './systems.js';
-import { StateManager } from './state.js';
+import { StateManager, sanitizeItem } from './state.js';
+import { Narrative } from './narrative.js';
+import { decideSync, detectDrift } from './sync.js';
 import { ICONS, resolveIcon } from './icons.js';
+import { escapeHtml, cleanText, SafeMath } from './utils.js';
+
+/** PRNG determinístico (mulberry32). */
+function seeded(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const freshState = (faction = 'vampire') => {
+  const s = StateManager.createDefaultState('Tester', faction);
+  s.created = true;
+  return s;
+};
 
 export const Diagnostics = {
   runAll() {
     const results = [];
     const assert = (label, condition) => results.push({ label, pass: Boolean(condition) });
+    const safe = (label, fn) => {
+      try { assert(label, fn()); } catch (e) { results.push({ label: `${label} (erro: ${e.message})`, pass: false }); }
+    };
 
-    assert('Curva de XP crescente (Nvl 1 < Nvl 10)', Formulas.xpToNextLevel(1) < Formulas.xpToNextLevel(10));
-    assert('Escalonamento de Abismo (Andar 10 é Mini-Chefe)', AbyssEngine.generateFloorEnemy(10).isMiniBoss === true);
+    // ---- Fórmulas e curvas ------------------------------------------------
+    safe('Curva de XP crescente (Nvl 1 < Nvl 10)', () => Formulas.xpToNextLevel(1) < Formulas.xpToNextLevel(10));
+    safe('Mitigação nunca zera o dano (mín. 1) e é monotônica', () =>
+      Formulas.mitigate(10, 1e6) >= 1 && Formulas.mitigate(50, 10) >= Formulas.mitigate(50, 100) && Formulas.mitigate(30, 0) === 30);
+    safe('Bônus de facção vale desde o início (5 x 1,10 arredonda para 6)', () => {
+      const w = freshState('werewolf');
+      return Formulas.getEffectiveStats(w).strength === 6 && Formulas.getEffectiveStats(w).vitality === 6;
+    });
 
-    const mockState = StateManager.createDefaultState('Tester', 'vampire');
-    const enemy = AbyssEngine.generateFloorEnemy(1);
-    const battle = CombatEngine.simulateBattle(mockState, enemy);
-    assert('Simulação de combate retorna logs válidos', Array.isArray(battle.logs) && battle.logs.length > 0);
+    // ---- Abismo -----------------------------------------------------------
+    safe('Andar 10 é Mini-Chefe (isBoss e isMiniBoss)', () => {
+      const e = AbyssEngine.generateFloorEnemy(10);
+      return e.isBoss === true && e.isMiniBoss === true && Boolean(e.mechanic);
+    });
+    safe('Andar comum não é chefe', () => AbyssEngine.generateFloorEnemy(7).isBoss === false);
+    safe('Zonas temáticas mudam a cada 10 andares', () =>
+      AbyssEngine.getZone(1).name === AbyssEngine.getZone(10).name && AbyssEngine.getZone(10).name !== AbyssEngine.getZone(11).name);
+    safe('Vencer a fronteira avança; farmar andar antigo não avança', () => {
+      const ab = { floor: 3, maxFloor: 3 };
+      const adv = WorldSystems.applyAbyssVictory(ab, 3);
+      const farm = WorldSystems.applyAbyssVictory(ab, 1);
+      return adv === true && ab.maxFloor === 4 && ab.floor === 4 && farm === false && ab.maxFloor === 4;
+    });
+    safe('Andares vencidos = fronteira - 1 (meta "Vencer Andar 15" sem off-by-one)', () => {
+      const s = freshState();
+      s.abyss = { floor: 15, maxFloor: 15 };
+      const before = Formulas.getClearedFloors(s);
+      WorldSystems.applyAbyssVictory(s.abyss, 15);
+      return before === 14 && Formulas.getClearedFloors(s) === 15;
+    });
+    safe('Navegação de andares respeita os limites', () => {
+      const ab = { floor: 1, maxFloor: 5 };
+      WorldSystems.stepAbyssFloor(ab, -1);
+      const a = ab.floor;
+      WorldSystems.stepAbyssFloor(ab, 'top');
+      const b = ab.floor;
+      WorldSystems.stepAbyssFloor(ab, 1);
+      return a === 1 && b === 5 && ab.floor === 5;
+    });
 
-    const iconCategories = Object.keys(ICONS);
-    assert('Módulo centralizado ICONS carregado', iconCategories.length >= 8 && resolveIcon('stats.strength') !== null);
+    // ---- Combate ----------------------------------------------------------
+    safe('Simulação retorna logs, frames e resultado coerentes', () => {
+      const battle = CombatEngine.simulateBattle(freshState(), AbyssEngine.generateFloorEnemy(1), { rng: seeded(1) });
+      return Array.isArray(battle.logs) && battle.logs.length > 0 && battle.frames.length === battle.logs.length && typeof battle.won === 'boolean';
+    });
+    safe('Combate é reprodutível com a mesma semente', () => {
+      const a = CombatEngine.simulateBattle(freshState(), AbyssEngine.generateFloorEnemy(2), { rng: seeded(42) });
+      const b = CombatEngine.simulateBattle(freshState(), AbyssEngine.generateFloorEnemy(2), { rng: seeded(42) });
+      return a.won === b.won && a.remainingHp === b.remainingHp && a.logs.length === b.logs.length;
+    });
+    safe('Vitória implica jogador vivo; derrota nunca deixa HP < 1', () => {
+      let ok = true;
+      for (let i = 1; i <= 40; i++) {
+        const r = CombatEngine.simulateBattle(freshState(i % 2 ? 'vampire' : 'werewolf'), AbyssEngine.generateFloorEnemy(1 + (i % 12)), { rng: seeded(i) });
+        if (r.remainingHp < 1) ok = false;
+        if (r.won && r.remainingHp < 1) ok = false;
+      }
+      return ok;
+    });
+    safe('Lobisomem e Vampiro são ambos viáveis no início (>=60% vs alvo moderado)', () => {
+      const rates = ['vampire', 'werewolf'].map(f => {
+        let w = 0;
+        const N = 150;
+        for (let i = 0; i < N; i++) {
+          const s = freshState(f);
+          const target = { id: 't', isBoss: false, name: 'Sentinela', tier: 'Comum', level: 1, stats: { strength: 6, defense: 5, agility: 4, vitality: 6 } };
+          if (CombatEngine.simulateBattle(s, target, { rng: seeded(1000 + i), lore: false }).won) w++;
+        }
+        return w / N;
+      });
+      return rates[0] >= 0.6 && rates[1] >= 0.6;
+    });
+    safe('Frenesi Lunar aumenta o dano das habilidades (buff vale para skills)', () => {
+      const s = freshState('werewolf');
+      const p = Formulas.getCombatProfile(Formulas.getEffectiveStats(s), s.level, s);
+      const rollHit = ({ mult = 1, base = 1 }) => ({ dodged: false, damage: Math.floor(100 * mult * base), isCrit: false });
+      const run = (dmgMult) => CombatEngine.executePlayerSkill({
+        skill: { id: 'rending_claws', name: 'x' }, pEff: { strength: 10 }, pProfile: p, eProfile: { armor: 0 },
+        dmgMult, vampMult: 1, noHeal: false, allowCrit: true, rollHit
+      }).damage;
+      return run(1.45) > run(1.0);
+    });
+    safe('Habilidades não relançam Frenesi enquanto ativo', () => {
+      const skills = [{ id: 'lunar_frenzy', currentCd: 0 }, { id: 'rending_claws', currentCd: 0 }];
+      return CombatEngine.pickSkill(skills, 2).id === 'rending_claws' && CombatEngine.pickSkill(skills, 0).id === 'lunar_frenzy';
+    });
+    safe('Lua Cheia dá +30% de dano só ao Lobisomem (config neutra)', () => {
+      const full = GameConfig.moonPhases.find(m => m.id === 'full_moon');
+      return full.dmgMult === 1.0;
+    });
+    safe('Poder da Runa do Eclipse converte Defesa em Força de fato', () => {
+      const s = freshState();
+      s.stats.defense = 100;
+      const base = Formulas.getEffectiveStats(s);
+      s.equipment.weapon = { type: 'equipment', slot: 'weapon', stats: { strength: 1, defense: 0, agility: 0, vitality: 0 }, runes: ['rune_eclipse'], rarity: 'rare', upgradeLevel: 0 };
+      const withRune = Formulas.getEffectiveStats(s);
+      return withRune.strength > base.strength + 5 && withRune.defense < base.defense;
+    });
 
+    // ---- Itens, forja e consistência de números ---------------------------
+    safe('Atributos mostrados na UI = atributos usados no combate (forja +N)', () => {
+      const s = freshState();
+      const item = { type: 'equipment', slot: 'weapon', rarity: 'rare', level: 5, upgradeLevel: 10, temper: 0, runes: [], stats: { strength: 40, defense: 0, agility: 10, vitality: 0 } };
+      s.equipment.weapon = item;
+      const ui = WorldSystems.getItemEffectiveStats(item);
+      const eq = Formulas.getEquipmentBonuses(s);
+      return ui.strength === eq.strength && ui.agility === eq.agility;
+    });
+    safe('Têmpera Lunar aumenta atributos e tem custo crescente', () => {
+      const item = { upgradeLevel: 0, temper: 0, stats: { strength: 100, defense: 0, agility: 0, vitality: 0 } };
+      const a = WorldSystems.getItemEffectiveStats(item).strength;
+      item.temper = 2;
+      return WorldSystems.getItemEffectiveStats(item).strength > a && WorldSystems.getTemperCost({ temper: 0 }) < WorldSystems.getTemperCost({ temper: 1 }) && WorldSystems.getTemperCost({ temper: 3 }) === null;
+    });
     const sword = { name: 'Lâmina', slot: 'weapon', rarity: 'rare', level: 2, price: 200, upgradeLevel: 0, stats: { strength: 10, defense: 0, agility: 4, vitality: 0 } };
-    assert('Venda na loja retorna exatamente 50% do valor original', WorldSystems.getItemSellValue(sword) === 100);
-
+    safe('Venda na loja retorna exatamente 50% do valor original', () => WorldSystems.getItemSellValue(sword) === 100);
     const betterSword = { name: 'Espada Ancestral', slot: 'weapon', rarity: 'epic', level: 4, price: 500, upgradeLevel: 0, stats: { strength: 16, defense: 2, agility: 4, vitality: 5 } };
-    const cmp = WorldSystems.compareItemWithEquipped(betterSword, sword);
-    assert('Comparação de equipamentos calcula deltas e saldo positivo corretamente', cmp.deltas.strength === 6 && cmp.deltas.agility === 0 && cmp.totalScoreDelta === 13);
+    safe('Comparação de equipamentos calcula deltas e saldo positivo', () => {
+      const cmp = WorldSystems.compareItemWithEquipped(betterSword, sword);
+      return cmp.deltas.strength === 6 && cmp.deltas.agility === 0 && cmp.totalScoreDelta === 13;
+    });
+    safe('Comparação contra slot vazio identifica ganho total', () => {
+      const cmpEmpty = WorldSystems.compareItemWithEquipped(sword, null);
+      return !cmpEmpty.hasEquipped && cmpEmpty.totalScoreDelta === 14;
+    });
+    safe('Bolsa cheia sucata equipamentos automaticamente', () => {
+      const s = freshState();
+      s.inventory = Array.from({ length: GameConfig.curves.inventoryCap }, () => ({ type: 'consumable' }));
+      const scrap0 = s.materials.scrap;
+      const r = WorldSystems.addToBag(s, { ...sword, type: 'equipment' });
+      return r.stored === false && s.materials.scrap > scrap0 && s.inventory.length === GameConfig.curves.inventoryCap;
+    });
+    safe('Runas encaixadas voltam à bolsa ao extrair do item', () => {
+      const runes = WorldSystems.extractRunes({ runes: ['rune_abyss', 'rune_pack'] });
+      return runes.length === 2 && runes[0].uid !== runes[1].uid;
+    });
 
-    const cmpEmpty = WorldSystems.compareItemWithEquipped(sword, null);
-    assert('Comparação contra slot vazio identifica ganho total', !cmpEmpty.hasEquipped && cmpEmpty.totalScoreDelta === 14);
+    // ---- Tempo: lua, trabalho, expedição ----------------------------------
+    safe('Lua: 4 fases de 6h formam ciclo de 24h', () => {
+      const t0 = 1_700_000_000_000;
+      const ids = [0, 1, 2, 3].map(i => WorldSystems.getCurrentMoonPhase(t0 + i * 6 * 3600 * 1000).id);
+      const info = WorldSystems.getMoonInfo(t0);
+      return new Set(ids).size === 4 && info.msLeft > 0 && info.msLeft <= 6 * 3600 * 1000
+        && WorldSystems.getCurrentMoonPhase(t0).id === WorldSystems.getCurrentMoonPhase(t0 + 24 * 3600 * 1000).id;
+    });
+    safe('Trabalho contínuo tem teto (24h) e não rende infinito', () => {
+      const s = freshState();
+      const start = 1_000_000;
+      s.activity = { type: 'working', startTime: start, durationSec: 0 };
+      const a = Formulas.calculateWorkAccrued(s, start + 24 * 3600 * 1000);
+      const b = Formulas.calculateWorkAccrued(s, start + 96 * 3600 * 1000);
+      return a.gold === b.gold && a.gold > 0 && b.isFinished && b.isContinuous === true && b.progressPct === 100;
+    });
+    safe('Bônus do Batedor encurta o tempo sem reduzir a recompensa', () => {
+      const scout = { classId: 'scout', basePower: 50, uid: 'a' };
+      const d = WorldSystems.getExpeditionDurations(2, [scout]);
+      const s = freshState();
+      const exp = { regionId: 'catacombs', durationSec: d.durationSec, baseDurationSec: d.nominalSec };
+      const scoutRes = WorldSystems.resolveExpeditionRewards(exp, [scout], s, () => 0.99);
+      const plain = { classId: 'brute', basePower: 50 / 1.15, uid: 'b' };
+      const d2 = WorldSystems.getExpeditionDurations(2, [plain]);
+      const plainRes = WorldSystems.resolveExpeditionRewards({ regionId: 'catacombs', durationSec: d2.durationSec, baseDurationSec: d2.nominalSec }, [{ classId: 'x', basePower: 50, uid: 'b' }], s, () => 0.99);
+      return d.durationSec < d.nominalSec && scoutRes.scrap === plainRes.scrap;
+    });
+    safe('Esquadrão fraco pode ficar ferido; esquadrão forte nunca', () => {
+      const s = freshState();
+      const weak = [{ classId: 'x', basePower: 5, uid: 'w', name: 'Fraco' }];
+      const strong = [{ classId: 'x', basePower: 500, uid: 's', name: 'Forte' }];
+      const exp = { regionId: 'abyssal_rift', durationSec: 7200, baseDurationSec: 7200 };
+      return WorldSystems.resolveExpeditionRewards(exp, weak, s, () => 0).injured !== null
+        && WorldSystems.resolveExpeditionRewards(exp, strong, s, () => 0).injured === null;
+    });
+    safe('Regeneração de HP cresce com a Muralha Gótica', () => {
+      const s = freshState();
+      const a = Formulas.getHpRegenPctPerMin(s);
+      s.hideout.bastion = 10;
+      return Formulas.getHpRegenPctPerMin(s) > a;
+    });
+
+    // ---- Segurança do save (XSS e estados impossíveis) --------------------
+    safe('escapeHtml/cleanText neutralizam marcação', () =>
+      escapeHtml('<img src=x onerror=1>') === '&lt;img src=x onerror=1&gt;' && !/[<>"'&]/.test(cleanText('<b>"x"&\'y\'</b>', 40)));
+    safe('Save adulterado: nomes limpos, tipos e limites corrigidos', () => {
+      const evil = JSON.parse(JSON.stringify(freshState()));
+      evil.name = '<script>alert(1)</script>';
+      evil.level = 'abc';
+      evil.abyss = { floor: 999, maxFloor: 5 };
+      evil.inventory = [{ type: 'equipment', slot: 'weapon', name: '<b onmouseover=1>X</b>', rarity: 'hack', stats: { strength: 1e30, defense: 'a' }, runes: ['rune_abyss', 'inexistente'] }, { type: 'consumable', id: 'nao-existe' }, 'lixo', null];
+      evil.followers = [{ classId: 'scout', name: '<i>x</i>', basePower: 20 }, { classId: 'invalida' }];
+      evil.lastTickTime = Date.now() + 1e10;
+      const c = StateManager.migrateAndSanitize(evil);
+      const item = c.inventory[0];
+      return !/[<>]/.test(c.name) && c.level === 1 && c.abyss.floor === 5 && c.inventory.length === 1
+        && !/[<>]/.test(item.name) && item.rarity === 'common' && item.stats.strength <= 1e9 && item.runes.length === 1
+        && c.followers.length === 1 && !/[<>]/.test(c.followers[0].name) && c.lastTickTime <= Date.now();
+    });
+    safe('sanitizeItem rejeita tipos inválidos e reconstrói consumíveis do catálogo', () => {
+      const pot = sanitizeItem({ type: 'consumable', id: 'pot_hp_small', effect: 'hackeado', amountPct: 99 });
+      return sanitizeItem({ type: 'arma-secreta' }) === null && pot.effect === 'heal_hp' && pot.amountPct === 0.5;
+    });
+    safe('Save válido sobrevive a sanitização sem perdas relevantes', () => {
+      const s = freshState('werewolf');
+      s.level = 12; s.gold = 777; s.prestige.count = 2; s.abyss = { floor: 4, maxFloor: 9 };
+      const c = StateManager.migrateAndSanitize(JSON.parse(JSON.stringify(s)));
+      return c.level === 12 && Math.floor(c.gold) === 777 && c.prestige.count === 2 && c.abyss.maxFloor === 9 && c.faction === 'werewolf';
+    });
+
+    // ---- Nuvem (Supabase): política de reconciliação ----------------------
+    const L = (extra = {}) => ({ created: true, level: 5, updatedAt: 1000, cloudOwnerId: 'u1', cloudSyncedAt: 1000, lastDeviceId: 'd1', ...extra });
+    safe('Sem save na nuvem: envia o local; sem personagem local: carrega a nuvem', () =>
+      decideSync({ local: L(), remote: null, userId: 'u1', deviceId: 'd1' }).action === 'push-local'
+      && decideSync({ local: { created: false }, remote: { level: 9, updatedAt: 5 }, userId: 'u1', deviceId: 'd1' }).action === 'load-remote');
+    safe('Mesmo aparelho/dono sem mudança remota: envia sem perguntar', () =>
+      decideSync({ local: L(), remote: { updatedAt: 1000, lastDeviceId: 'd1', level: 5 }, userId: 'u1', deviceId: 'd1' }).action === 'push-local');
+    safe('Outro aparelho gravou depois: pergunta (nunca sobrescreve em silêncio)', () => {
+      const r = decideSync({ local: L(), remote: { updatedAt: 5000, lastDeviceId: 'd2', level: 8 }, userId: 'u1', deviceId: 'd1' });
+      return r.action === 'ask' && r.reason === 'other-device' && r.recommended === 'cloud';
+    });
+    safe('Save local de outra conta: pergunta com motivo "other-account"', () => {
+      const r = decideSync({ local: L({ cloudOwnerId: 'outro' }), remote: { updatedAt: 1, lastDeviceId: 'd1', level: 2 }, userId: 'u1', deviceId: 'd1' });
+      return r.action === 'ask' && r.reason === 'other-account' && r.recommended === 'local';
+    });
+    safe('Save local nunca vinculado + nuvem existente: pergunta (reset não apaga a nuvem)', () =>
+      decideSync({ local: L({ cloudOwnerId: null, cloudSyncedAt: 0 }), remote: { updatedAt: 9, lastDeviceId: 'd1', level: 3 }, userId: 'u1', deviceId: 'd1' }).action === 'ask');
+    safe('detectDrift: sem registro remoto não há deriva', () =>
+      detectDrift({ state: L(), userId: 'u1', deviceId: 'd1', meta: null }) === false);
+
+    // ---- Narrativa --------------------------------------------------------
+    safe('Crônica offline é determinística, escapada e aplica recompensas pequenas', () => {
+      const ctx = { state: { level: 5, faction: 'vampire' }, offlineSec: 9 * 3600, passiveGold: 100, workFinished: true, expeditionReady: false, moon: GameConfig.moonPhases[0] };
+      const a = Narrative.offlineChronicle(ctx, seeded(3));
+      const b = Narrative.offlineChronicle(ctx, seeded(3));
+      return a.html === b.html && a.html.includes('chronicle-line') && a.rewards.gold >= 0;
+    });
+    safe('Título do jogador deriva das conquistas', () =>
+      Narrative.getTitle({}) === '' && Narrative.getTitle({ totalKills: 60 }) !== '');
+
+    // ---- Infra ------------------------------------------------------------
+    safe('Módulo centralizado ICONS carregado', () => Object.keys(ICONS).length >= 8 && resolveIcon('stats.strength') !== null);
+    safe('SafeMath.rint arredonda e limita', () => SafeMath.rint(5.5, 1) === 6 && SafeMath.rint(NaN, 3) === 3);
 
     return results;
   }

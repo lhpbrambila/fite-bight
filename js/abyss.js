@@ -1,19 +1,19 @@
 /**
  * ============================================================================
- * ABYSS.JS — MASMORRA INFINITA (O ABISMO) E BESTIÁRIO PERMANENTE
+ * ABYSS.JS — MASMORRA INFINITA (O ABISMO), ZONAS TEMÁTICAS E BESTIÁRIO
  * ============================================================================
  */
 import { SafeMath } from './utils.js';
 
 export const ABYSS_SPECIES = [
-  { id: 'abyss_wraith',   name: 'Aparição do Véu',     iconKey: 'abyssSpecies.abyss_wraith',  bonusType: 'gold', desc: '+2% Ouro global por marco' },
-  { id: 'abyss_hound',    name: 'Cão das Profundezas', iconKey: 'abyssSpecies.abyss_hound',   bonusType: 'crit', desc: '+1% Chance Crítica por marco' },
-  { id: 'abyss_golem',    name: 'Colosso de Obsidiana',iconKey: 'abyssSpecies.abyss_golem',   bonusType: 'def',  desc: '+3% Defesa efetiva por marco' },
-  { id: 'abyss_vampire',  name: 'Nobre Caído',         iconKey: 'abyssSpecies.abyss_vampire', bonusType: 'dmg',  desc: '+3% Dano efetivo por marco' },
-  { id: 'abyss_horror',   name: 'Horror Cósmico',      iconKey: 'abyssSpecies.abyss_horror',  bonusType: 'xp',   desc: '+2% XP global por marco' }
+  { id: 'abyss_wraith',   name: 'Aparição do Véu',      iconKey: 'abyssSpecies.abyss_wraith',  bonusType: 'gold', desc: '+2% Ouro global por marco' },
+  { id: 'abyss_hound',    name: 'Cão das Profundezas',  iconKey: 'abyssSpecies.abyss_hound',   bonusType: 'crit', desc: '+1% Chance Crítica por marco' },
+  { id: 'abyss_golem',    name: 'Colosso de Obsidiana', iconKey: 'abyssSpecies.abyss_golem',   bonusType: 'def',  desc: '+3% Defesa efetiva por marco' },
+  { id: 'abyss_vampire',  name: 'Nobre Caído',          iconKey: 'abyssSpecies.abyss_vampire', bonusType: 'dmg',  desc: '+3% Dano efetivo por marco' },
+  { id: 'abyss_horror',   name: 'Horror Cósmico',       iconKey: 'abyssSpecies.abyss_horror',  bonusType: 'xp',   desc: '+2% XP global por marco' }
 ];
 
-const MINI_BOSS_MECHANICS = [
+export const MINI_BOSS_MECHANICS = [
   {
     id: 'obsidian_shell',
     name: 'Carapaça de Obsidiana',
@@ -31,9 +31,32 @@ const MINI_BOSS_MECHANICS = [
   }
 ];
 
+/** Zonas temáticas: cada uma cobre 10 andares (um ciclo de mini-chefe). */
+export const ABYSS_ZONES = [
+  { name: 'Átrio dos Sussurros',            lore: 'Velas sem chama tremem. Algo respira atrás das paredes.' },
+  { name: 'Ossuário Submerso',              lore: 'A água negra guarda os ossos de quem tentou descer antes de você.' },
+  { name: 'Galeria dos Espelhos Quebrados', lore: 'Cada caco mostra um você diferente — e nenhum deles está sorrindo.' },
+  { name: 'Catedral Invertida',             lore: 'Os vitrais apontam para baixo. Os sinos tocam sozinhos, ao contrário.' },
+  { name: 'Rio de Cinzas',                  lore: 'O chão se desfaz em pó morno. O céu aqui é feito de olhos fechados.' },
+  { name: 'Trono do Vazio',                 lore: 'Não há paredes, só a certeza de que o Abismo também olha de volta.' }
+];
+
 export const BESTIARY_MILESTONES = [100, 1000, 10000, 50000];
 
 export const AbyssEngine = {
+  /** Zona temática do andar (repete com sufixo de ciclo depois da última). */
+  getZone(floor) {
+    const f = SafeMath.int(floor, 1, 1000000);
+    const idx = Math.floor((f - 1) / 10);
+    const zone = ABYSS_ZONES[idx % ABYSS_ZONES.length];
+    const cycle = Math.floor(idx / ABYSS_ZONES.length);
+    return {
+      name: cycle > 0 ? `${zone.name} (Ciclo ${cycle + 1})` : zone.name,
+      lore: zone.lore,
+      index: idx
+    };
+  },
+
   generateFloorEnemy(floor) {
     const f = SafeMath.int(floor, 1, 1000000);
     const isMiniBoss = f % 10 === 0;
@@ -52,6 +75,7 @@ export const AbyssEngine = {
       id: `abyss_f${f}`,
       speciesId: species.id,
       isBoss: isMiniBoss,
+      isMiniBoss,                // alias usado por UI e testes
       isAbyss: true,
       floor: f,
       name: isMiniBoss ? `[Guardião A${f}] ${species.name}` : `${species.name} (Andar ${f})`,

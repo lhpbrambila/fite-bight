@@ -1,16 +1,44 @@
+/**
+ * ============================================================================
+ * SYSTEMS.JS — LUA, CLÃ, EXPEDIÇÕES, ITENS, RUNAS, BOLSA E REGRAS DO ABISMO
+ * ============================================================================
+ */
 import { GameConfig } from './config.js';
 import { SafeMath } from './utils.js';
 
-const FOLLOWER_NAMES = ['Lucian', 'Vespera', 'Kael', 'Morwen', 'Draven', 'Selene', 'Orlok', 'Nyx'];
+const FOLLOWER_NAMES = [
+  'Lucian', 'Vespera', 'Kael', 'Morwen', 'Draven', 'Selene', 'Orlok', 'Nyx',
+  'Isolde', 'Cassian', 'Thalia', 'Mordecai', 'Ravenna', 'Silas', 'Lilith', 'Corvin',
+  'Elara', 'Dorian', 'Morgana', 'Valerian', 'Sorrel', 'Ambrose', 'Nerys', 'Caligo'
+];
+const FOLLOWER_EPITHETS = [
+  'o Silencioso', 'a Pálida', 'das Cinzas', 'do Corvo', 'Sem Sombra', 'a Insone',
+  'do Véu', 'o Faminto', 'da Lua Baixa', 'Mão-de-Névoa', 'o Penitente', 'dos Sinos'
+];
+
+const pick = (arr, rng = Math.random) => arr[Math.floor(rng() * arr.length)];
 
 export const WorldSystems = {
-  getCurrentMoonPhase(nowMs = Date.now()) {
+  // ---------------------------------------------------------------- LUA
+  getMoonInfo(nowMs = Date.now()) {
     const phases = GameConfig.moonPhases;
-    const sixHoursMs = 24 * 3600 * 1000;
-    const idx = Math.floor(nowMs / sixHoursMs) % phases.length;
-    return phases[idx];
+    const phaseMs = GameConfig.curves.moonPhaseHours * 3600 * 1000;
+    const slot = Math.floor(nowMs / phaseMs);
+    const idx = slot % phases.length;
+    const endsAt = (slot + 1) * phaseMs;
+    return {
+      phase: phases[idx],
+      next: phases[(idx + 1) % phases.length],
+      msLeft: endsAt - nowMs,
+      endsAt
+    };
   },
 
+  getCurrentMoonPhase(nowMs = Date.now()) {
+    return this.getMoonInfo(nowMs).phase;
+  },
+
+  // ---------------------------------------------------------------- CLÃ
   getMaxClanSlots(state) {
     const upgSlots = (state.prestige?.upgrades?.clanExpansion || 0) * GameConfig.prestige.upgrades.clanExpansion.slotsPerLevel;
     const eclipseSlot = state.challenges?.completed?.eternal_eclipse ? 1 : 0;
@@ -24,13 +52,19 @@ export const WorldSystems = {
     );
   },
 
-  generateFollower(playerLevel = 1) {
+  generateFollower(playerLevel = 1, existingFollowers = [], rng = Math.random) {
     const classKeys = Object.keys(GameConfig.followerClasses);
-    const classId = classKeys[Math.floor(Math.random() * classKeys.length)];
+    const classId = classKeys[Math.floor(rng() * classKeys.length)];
     const cls = GameConfig.followerClasses[classId];
-    const name = FOLLOWER_NAMES[Math.floor(Math.random() * FOLLOWER_NAMES.length)];
 
-    const roll = Math.random();
+    const used = new Set(existingFollowers.map(f => f.name));
+    let name = '';
+    for (let i = 0; i < 40; i++) {
+      name = `${pick(FOLLOWER_NAMES, rng)} ${pick(FOLLOWER_EPITHETS, rng)}`;
+      if (!used.has(name)) break;
+    }
+
+    const roll = rng();
     const rarity = roll < 0.55 ? 'common' : (roll < 0.85 ? 'uncommon' : (roll < 0.96 ? 'rare' : 'epic'));
     const mult = GameConfig.rarities[rarity].mult;
 
@@ -43,8 +77,13 @@ export const WorldSystems = {
       rarity,
       level: SafeMath.int(playerLevel, 1),
       basePower: SafeMath.int((12 + playerLevel * 3) * mult, 10),
-      onExpedition: false
+      onExpedition: false,
+      injuredUntil: 0
     };
+  },
+
+  isFollowerInjured(follower, nowMs = Date.now()) {
+    return (Number(follower?.injuredUntil) || 0) > nowMs;
   },
 
   calculateFollowerPower(follower) {
@@ -56,11 +95,21 @@ export const WorldSystems = {
     return followers.reduce((sum, f) => sum + this.calculateFollowerPower(f), 0);
   },
 
-  resolveExpeditionRewards(expedition, squadFollowers, state) {
+  /** Duração real (com bônus do Batedor) e nominal (usada para calcular recompensas). */
+  getExpeditionDurations(hours, squadFollowers = []) {
+    const nominalSec = Math.floor(hours * 3600);
+    const hasScout = squadFollowers.some(f => f.classId === 'scout');
+    return { nominalSec, durationSec: Math.floor(nominalSec * (hasScout ? 0.90 : 1.0)) };
+  },
+
+  resolveExpeditionRewards(expedition, squadFollowers, state, rng = Math.random) {
     const reg = GameConfig.expeditionRegions.find(r => r.id === expedition.regionId) || GameConfig.expeditionRegions[0];
-    const hoursMult = (expedition.durationSec / 3600) / 2;
+    // As recompensas seguem a duração NOMINAL: o bônus de tempo do Batedor é ganho real, não cosmético.
+    const nominalSec = expedition.baseDurationSec || expedition.durationSec;
+    const hoursMult = (nominalSec / 3600) / 2;
     const power = this.calculateSquadPower(squadFollowers);
-    const efficiency = Math.min(2.2, Math.max(0.5, power / Math.max(1, reg.reqPower)));
+    const ratio = power / Math.max(1, reg.reqPower);
+    const efficiency = Math.min(2.2, Math.max(0.5, ratio));
 
     const bruteBonus = squadFollowers.some(f => f.classId === 'brute') ? 1.25 : 1.0;
     const occultistBonus = squadFollowers.some(f => f.classId === 'occultist') ? 1.25 : 1.0;
@@ -73,12 +122,42 @@ export const WorldSystems = {
     const moon = this.getCurrentMoonPhase();
     const runeChance = Math.min(0.95, (reg.runeChance + scoutBonus) * moon.dropMult);
     let foundRune = null;
-    if (Math.random() < runeChance) {
-      const tpl = GameConfig.runeCatalog[Math.floor(Math.random() * GameConfig.runeCatalog.length)];
-      foundRune = { ...tpl, uid: `rune_${Date.now()}_${Math.random().toString(36).slice(2, 6)}` };
+    if (rng() < runeChance) {
+      const tpl = GameConfig.runeCatalog[Math.floor(rng() * GameConfig.runeCatalog.length)];
+      foundRune = this.createRune(tpl.id);
     }
 
-    return { scrap, lunarShards, xp, foundRune };
+    // Risco: esquadrão abaixo do poder recomendado pode deixar alguém ferido.
+    let injured = null;
+    if (ratio < 1 && squadFollowers.length > 0) {
+      const chance = Math.min(0.6, (1 - ratio) * 0.75);
+      if (rng() < chance) {
+        const victim = squadFollowers[Math.floor(rng() * squadFollowers.length)];
+        const sec = Math.max(600, Math.floor(GameConfig.curves.injuryBaseSec * Math.max(1, hoursMult) * (2 - ratio)));
+        injured = { uid: victim.uid, name: victim.name, sec };
+      }
+    }
+
+    return { scrap, lunarShards, xp, foundRune, injured, regionName: reg.name, efficiency, ratio };
+  },
+
+  // ---------------------------------------------------------------- ITENS
+  getItemUpgradeMult(item) {
+    const upg = 1 + (item?.upgradeLevel || 0) * GameConfig.curves.upgradeStatPerLevel;
+    const tmp = 1 + (item?.temper || 0) * GameConfig.curves.temperStatPerLevel;
+    return upg * tmp;
+  },
+
+  /** Fonte única dos atributos de um item (UI e combate usam exatamente isto). */
+  getItemEffectiveStats(item) {
+    const totals = { strength: 0, defense: 0, agility: 0, vitality: 0 };
+    if (!item || !item.stats) return totals;
+    const mult = this.getItemUpgradeMult(item);
+    Object.keys(totals).forEach(k => {
+      const baseStat = item.stats[k] || 0;
+      totals[k] = baseStat > 0 ? SafeMath.int(baseStat * mult, 1) : 0;
+    });
+    return totals;
   },
 
   getSalvageValue(item) {
@@ -103,17 +182,6 @@ export const WorldSystems = {
     if (!item) return 0;
     const original = this.getItemOriginalPrice(item);
     return Math.max(1, Math.floor(original * 0.5));
-  },
-
-  getItemEffectiveStats(item) {
-    const totals = { strength: 0, defense: 0, agility: 0, vitality: 0 };
-    if (!item || !item.stats) return totals;
-    const upgMult = 1 + ((item.upgradeLevel || 0) * 0.15);
-    Object.keys(totals).forEach(k => {
-      const baseStat = item.stats[k] || 0;
-      totals[k] = baseStat > 0 ? SafeMath.int(baseStat * upgMult, 1) : 0;
-    });
-    return totals;
   },
 
   compareItemWithEquipped(candidateItem, equippedItem) {
@@ -150,6 +218,13 @@ export const WorldSystems = {
     };
   },
 
+  /** Têmpera Lunar: sumidouro dos Fragmentos Lunares (até 3 níveis por item). */
+  getTemperCost(item) {
+    const costs = GameConfig.curves.temperCosts;
+    const lvl = item?.temper || 0;
+    return lvl >= costs.length ? null : costs[lvl];
+  },
+
   getItemRuneSlots(item, state) {
     const rCfg = GameConfig.rarities[item.rarity] || GameConfig.rarities.common;
     let slots = rCfg.runeSlots || 0;
@@ -157,6 +232,18 @@ export const WorldSystems = {
       slots += 1;
     }
     return slots;
+  },
+
+  // ---------------------------------------------------------------- RUNAS
+  createRune(runeId) {
+    const tpl = GameConfig.runeCatalog.find(r => r.id === runeId);
+    if (!tpl) return null;
+    return { ...tpl, uid: `rune_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` };
+  },
+
+  /** Devolve à bolsa as runas encaixadas num item que vai ser vendido/sucatado. */
+  extractRunes(item) {
+    return (item?.runes || []).map(id => this.createRune(id)).filter(Boolean);
   },
 
   getActiveRuneIds(state) {
@@ -169,5 +256,55 @@ export const WorldSystems = {
       }
     }
     return ids;
+  },
+
+  // ---------------------------------------------------------------- BOLSA
+  getBagCapacity() {
+    return GameConfig.curves.inventoryCap;
+  },
+
+  isBagFull(state) {
+    return state.inventory.length >= this.getBagCapacity();
+  },
+
+  /** Guarda na bolsa; se estiver cheia, equipamentos são sucatados automaticamente. */
+  addToBag(state, item) {
+    if (!this.isBagFull(state)) {
+      state.inventory.push(item);
+      return { stored: true, scrap: 0 };
+    }
+    if (item.type === 'equipment') {
+      const scrap = this.getSalvageValue(item);
+      state.materials.scrap += scrap;
+      return { stored: false, scrap };
+    }
+    return { stored: false, scrap: 0 };
+  },
+
+  // ---------------------------------------------------------------- ABISMO
+  /** Andares vencidos: maxFloor é a fronteira (próximo andar ainda não vencido). */
+  getClearedFloors(abyss) {
+    return Math.max(0, SafeMath.int(abyss?.maxFloor, 1) - 1);
+  },
+
+  /**
+   * Registra uma vitória no andar `wonFloor`.
+   * Vencer a fronteira avança a progressão; revisitar um andar antigo (farm) não muda nada.
+   */
+  applyAbyssVictory(abyss, wonFloor) {
+    const progressed = wonFloor >= abyss.maxFloor;
+    if (progressed) {
+      abyss.maxFloor = wonFloor + 1;
+      abyss.floor = abyss.maxFloor;
+    }
+    return progressed;
+  },
+
+  /** Navega entre andares já liberados (delta numérico ou 'top' para a fronteira). */
+  stepAbyssFloor(abyss, delta) {
+    const max = SafeMath.int(abyss.maxFloor, 1);
+    if (delta === 'top') abyss.floor = max;
+    else abyss.floor = SafeMath.clamp(abyss.floor + delta, 1, max);
+    return abyss.floor;
   }
 };
