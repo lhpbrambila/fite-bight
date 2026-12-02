@@ -125,6 +125,12 @@
             <button class="btn btn-primary btn-block" id="btn-fight-boss">Desafiar Chefe</button>
           </div>
 
+          <div class="card nemesis-card hidden" id="nemesis-card">
+            <div class="card-title"><span style="display:inline-flex; align-items:center; gap:6px;"><span data-icon="combat.warning" data-size="sm" data-tone="crimson"></span> Seu Nêmesis</span></div>
+            <div id="ui-nemesis-info" style="margin-bottom: 8px;"></div>
+            <button class="btn btn-primary btn-block" id="btn-fight-nemesis">Enfrentar o Nêmesis</button>
+          </div>
+
           <div class="card">
             <div class="card-title">
               <span>Caçada nas Sombras</span>
@@ -265,9 +271,10 @@
 
       <!-- ABA 4: PRESTÍGIO & DESAFIOS -->
       <section id="tab-prestige" class="tab-panel">
-        <div class="subtabs">
-          <button class="btn btn-primary" id="subtab-p-awaken"><span data-icon="nav.prestige" data-size="sm"></span> Despertar</button>
-          <button class="btn" id="subtab-p-challenges"><span data-icon="subtabs.challenges" data-size="sm"></span> Desafios</button>
+        <div class="subtabs-3">
+          <button class="btn btn-sm btn-primary" id="subtab-p-awaken"><span data-icon="nav.prestige" data-size="xs"></span> Despertar</button>
+          <button class="btn btn-sm" id="subtab-p-challenges"><span data-icon="subtabs.challenges" data-size="xs"></span> Desafios</button>
+          <button class="btn btn-sm" id="subtab-p-hall"><span data-icon="combat.win" data-size="xs"></span> Hall</button>
         </div>
 
         <div id="panel-p-awaken">
@@ -298,6 +305,15 @@
               Inicie um novo ciclo sob restrições severas para desbloquear bônus permanentes únicos.
             </p>
             <div id="challenges-list" style="display:flex; flex-direction:column; gap:8px;"></div>
+          </div>
+        </div>
+
+        <div id="panel-p-hall" style="display:none;">
+          <div class="card">
+            <div class="card-title"><span style="display:inline-flex; align-items:center; gap:6px;"><span data-icon="combat.win" data-size="sm" data-tone="gold"></span> Hall dos Imortais</span></div>
+            <p class="target-sub" style="margin-bottom:8px;">Cada Despertar grava aqui a lenda da vida que se encerrou.</p>
+            <div id="hall-summary" class="hall-summary"></div>
+            <div id="hall-list"></div>
           </div>
         </div>
       </section>

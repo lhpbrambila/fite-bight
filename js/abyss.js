@@ -22,7 +22,7 @@ export const MINI_BOSS_MECHANICS = [
   {
     id: 'soul_leech',
     name: 'Sanguessuga Abissal',
-    desc: 'Drena 8% do HP máximo do jogador por turno.'
+    desc: 'Drena 2,5% do HP máximo do jogador por turno e cura um terço disso em si.'
   },
   {
     id: 'dark_mirror',
@@ -63,7 +63,7 @@ export const AbyssEngine = {
     const species = ABYSS_SPECIES[(f - 1) % ABYSS_SPECIES.length];
 
     const baseStat = SafeMath.int(8 * Math.pow(f, 1.18), 6);
-    const bossMult = isMiniBoss ? 1.55 : 1.0;
+    const bossMult = isMiniBoss ? 1.1 : 1.0;
 
     let mechanic = null;
     if (isMiniBoss) {

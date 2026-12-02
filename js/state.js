@@ -10,6 +10,8 @@ import { ABYSS_SPECIES } from './abyss.js';
 import { SafeMath, cleanText } from './utils.js';
 import { CloudSync } from './supabase.js';
 import { detectDrift } from './sync.js';
+import { Nemesis } from './nemesis.js';
+import { Hall } from './hall.js';
 
 const DEVICE_KEY = 'noctis_dominion_device_v1';
 const SLOTS = ['weapon', 'armor', 'relic'];
@@ -155,7 +157,12 @@ export const StateManager = {
 
       challenges: { active: null, completed: {} },
 
+      nemesis: null,
+      hall: [],
+      lifeStartedAt: now,
+
       lifetime: {
+        nemesisSlain: 0,
         totalKills: 0,
         totalGoldEarned: 120,
         maxAbyssFloor: 0,
@@ -447,7 +454,12 @@ export const StateManager = {
       },
       challenges: { active: activeChallenge, completed },
 
+      nemesis: Nemesis.sanitize(src.nemesis),
+      hall: Hall.sanitize(src.hall),
+      lifeStartedAt: Math.min(now, SafeMath.int(src.lifeStartedAt || now, 0, 1e15)),
+
       lifetime: {
+        nemesisSlain: SafeMath.int(lt.nemesisSlain, 0, 1e9),
         totalKills: SafeMath.int(lt.totalKills, 0, 1e15),
         totalGoldEarned: SafeMath.clamp(lt.totalGoldEarned ?? 0, 0, 1e18),
         maxAbyssFloor: SafeMath.int(lt.maxAbyssFloor, 0, 1e9),

@@ -84,7 +84,8 @@ const TITLES = {
   kills: ['Aprendiz da Foice', 'Ceifador', 'Pesadelo dos Vivos', 'Ceifador da Noite'],
   gold:  ['Coletor de Moedas', 'Agiota das Sombras', 'Magnata Sombrio', 'Soberano do Tesouro Negro'],
   abyss: ['Curioso do Abismo', 'Andarilho do Véu', 'Habitante das Profundezas', 'Filho do Abismo'],
-  exped: ['Batedor de Cinzas', 'Mestre de Expedições', 'Cartógrafo das Trevas', 'Senhor das Rotas Proibidas']
+  exped: ['Batedor de Cinzas', 'Mestre de Expedições', 'Cartógrafo das Trevas', 'Senhor das Rotas Proibidas'],
+  nemesis: ['Quem Não Esquece', 'Algoz de Rivais', 'Cobrador de Dívidas', 'Dono das Próprias Cicatrizes']
 };
 
 function fmtDuration(sec) {
@@ -110,6 +111,27 @@ export const Narrative = {
   bossDefeat(enemy, rng = Math.random) {
     const boss = BOSS_LINES[enemy?.name];
     return boss ? pick(boss.defeat, rng) : null;
+  },
+
+  nemesisBorn(nem) {
+    return `${nem.name} sobreviveu ao duelo e guardou o seu cheiro. Nasce um Nêmesis: <strong>${nem.name}, ${nem.epithet}</strong>.`;
+  },
+  nemesisGrew(nem) {
+    return `${nem.name} ri baixo: cada vitória sobre você o torna maior. (Derrotas: ${nem.wins})`;
+  },
+  nemesisIntro(enemy, rng = Math.random) {
+    return [pick([
+      'Ele já esperava por você. Os passos ecoam como numa conversa interrompida.',
+      'Uma velha cicatriz lateja. O rival sorri: "Voltou para terminar?"',
+      'Não há pressa na voz dele. Só a memória do último encontro.'
+    ], rng)];
+  },
+  nemesisSlain(nem, rng = Math.random) {
+    return pick([
+      `O fim de ${nem.name} é silencioso. A cicatriz, enfim, para de latejar.`,
+      `${nem.name} cai de joelhos. "Eu... lembraria... de você", e se desfaz em cinzas.`,
+      'A dívida está paga. O Abismo anota o nome do vencedor.'
+    ], rng);
   },
 
   winFlavor(rng = Math.random) { return pick(WIN_FLAVOR, rng); },

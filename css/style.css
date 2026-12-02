@@ -648,3 +648,11 @@ nav.bottom-nav { padding-bottom: env(safe-area-inset-bottom); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* V5.1: Nêmesis & Hall dos Imortais */
+.nemesis-card { border-color: rgba(220, 38, 38, .55); margin-bottom: 12px; }
+.nemesis-name { color: #fca5a5; font-size: .9rem; }
+.hall-bests { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 10px; }
+.hall-bests div { background: var(--bg-elevated); border-radius: 8px; padding: 6px 4px; text-align: center; font-size: .62rem; color: var(--text-secondary); display: flex; flex-direction: column; gap: 2px; }
+.hall-bests strong { color: var(--accent-secondary); font-size: .8rem; }
+.hall-entry { margin-bottom: 8px; }

@@ -17,6 +17,8 @@ import { iconHTML, hydrateStaticIcons } from './icons.js';
 import { CloudSync } from './supabase.js';
 import { Narrative } from './narrative.js';
 import { FX } from './fx.js';
+import { Nemesis } from './nemesis.js';
+import { Hall } from './hall.js';
 
 const STAT_META = [
   { key: 'strength', label: 'Força', iconKey: 'stats.strength', tone: 'crimson', desc: 'Dano físico e sangramento.' },
@@ -29,7 +31,7 @@ const STAT_SHORT = { strength: 'FOR', defense: 'DEF', agility: 'AGI', vitality: 
 const SUBTABS = {
   hunt: ['hunt', 'abyss', 'bestiary', 'quests'],
   work: ['work', 'clan'],
-  prestige: ['awaken', 'challenges'],
+  prestige: ['awaken', 'challenges', 'hall'],
   settings: ['stats', 'backup']
 };
 const PREFIX = { hunt: 'h', work: 'd', prestige: 'p', settings: 's' };
@@ -139,6 +141,7 @@ export const UI = {
     $('btn-auto-hunt').addEventListener('click', () => this.cb.onAutoHunt());
     $('btn-fight-boss').addEventListener('click', () => this.cb.onFightBoss());
     $('btn-fight-abyss').addEventListener('click', () => this.cb.onFightAbyss());
+    $('btn-fight-nemesis').addEventListener('click', () => this.cb.onFightNemesis());
     $('btn-abyss-prev')?.addEventListener('click', () => this.cb.onAbyssNav(-1));
     $('btn-abyss-next')?.addEventListener('click', () => this.cb.onAbyssNav(1));
     $('btn-abyss-top')?.addEventListener('click', () => this.cb.onAbyssNav('top'));
@@ -565,6 +568,7 @@ export const UI = {
       $('btn-fight-boss').dataset.needEnergy = String(GameConfig.curves.bossEnergyCost);
       this.renderBossInfo();
       this.updateBossButton();
+      this.renderNemesis();
     } else if (sub === 'abyss') {
       this.renderAbyss();
     } else if (sub === 'bestiary') {
@@ -603,6 +607,50 @@ export const UI = {
         q.appendChild(row);
       });
     }
+  },
+
+  renderNemesis() {
+    const state = StateManager.state;
+    const card = $('nemesis-card');
+    const nem = state.nemesis;
+    card.classList.toggle('hidden', !nem);
+    if (!nem) return;
+    const e = Nemesis.generateEnemy(nem, state.level);
+    const cost = Nemesis.energyCost();
+    $('ui-nemesis-info').innerHTML = `
+      <strong class="nemesis-name">${iconHTML(nem.iconKey, { size: 'sm', tone: 'crimson', glow: true })} ${escapeHtml(nem.name)}, ${escapeHtml(nem.epithet)} (Nv ${e.level})</strong>
+      <div class="target-sub">Derrotou você ${nem.wins} vez(es) • FOR ${fmt(e.stats.strength)} | DEF ${fmt(e.stats.defense)} | VIT ${fmt(e.stats.vitality)}</div>
+      <div class="target-sub">Cada nova derrota o fortalece (até ${Nemesis.maxWins}). Vencê-lo rende ouro triplo, Sucata, Frag. Lunares e equipamento ${nem.wins >= 5 ? 'Épico' : 'Raro'}.</div>`;
+    const btn = $('btn-fight-nemesis');
+    btn.dataset.need = '1'; btn.dataset.idle = '1'; btn.dataset.needEnergy = String(cost);
+    btn.innerHTML = `${iconHTML('nav.hunt', { size: 'sm' })} Enfrentar (${cost} ${iconHTML('stats.energy', { size: 'xs', tone: 'energy' })})`;
+  },
+
+  renderHall() {
+    const hall = StateManager.state.hall || [];
+    const b = Hall.bests(hall);
+    const dur = (sec) => sec <= 0 ? '—' : (sec >= 86400 ? `${Math.floor(sec / 86400)}d ${Math.floor((sec % 86400) / 3600)}h` : `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}min`);
+    $('hall-summary').innerHTML = hall.length === 0
+      ? '<p class="muted center">Nenhuma vida registrada ainda. Desperte pela primeira vez para entrar no Hall.</p>'
+      : `<div class="hall-bests">
+           <div>Vidas<strong>${b.lives}</strong></div>
+           <div>Maior nível<strong>${b.bestLevel}</strong></div>
+           <div>Mais fundo<strong>Andar ${b.deepest}</strong></div>
+           <div>Mais veloz<strong>${dur(b.fastestSec)}</strong></div>
+         </div>`;
+    $('hall-list').innerHTML = [...hall].reverse().map(e => {
+      const ch = e.challenge ? GameConfig.prestige.challenges[e.challenge] : null;
+      return `
+        <div class="target-card col hall-entry">
+          <div class="row-between">
+            <strong>${iconHTML(`factions.${e.faction}`, { size: 'sm', tone: e.faction === 'werewolf' ? 'amber' : 'crimson' })} #${e.cycle} • ${escapeHtml(e.name)}</strong>
+            <span class="muted small">${e.at ? new Date(e.at).toLocaleDateString('pt-BR') : ''}</span>
+          </div>
+          ${e.title ? `<div class="char-title">«${escapeHtml(e.title)}»</div>` : ''}
+          <div class="target-sub">Nv ${e.level} • Abismo ${e.floors} • Chefes ${e.bosses} • Vida: ${dur(e.lifeSec)} • +${fmt(e.essence)} Essências</div>
+          ${ch ? `<div class="warn-line">Sob desafio: ${escapeHtml(ch.name)}</div>` : ''}
+        </div>`;
+    }).join('');
   },
 
   renderBossInfo() {
@@ -821,6 +869,7 @@ export const UI = {
   renderPrestigeSection() {
     this._applySubtabs('prestige');
     const state = StateManager.state;
+    if (this.subtab.prestige === 'hall') { this.renderHall(); return; }
     const minLvl = GameConfig.prestige.minLevelRequired;
     const gain = Formulas.calculatePrestigeGain(state);
     $('ui-essence-count').textContent = fmt(state.prestige.essence);

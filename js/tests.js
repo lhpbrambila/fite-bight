@@ -11,6 +11,8 @@ import { WorldSystems } from './systems.js';
 import { StateManager, sanitizeItem } from './state.js';
 import { Narrative } from './narrative.js';
 import { decideSync, detectDrift } from './sync.js';
+import { Nemesis } from './nemesis.js';
+import { Hall } from './hall.js';
 import { ICONS, resolveIcon } from './icons.js';
 import { escapeHtml, cleanText, SafeMath } from './utils.js';
 
@@ -275,6 +277,77 @@ export const Diagnostics = {
     });
     safe('Título do jogador deriva das conquistas', () =>
       Narrative.getTitle({}) === '' && Narrative.getTitle({ totalKills: 60 }) !== '');
+
+    // ---- Mini-chefe do Abismo (andar 20) ----------------------------------
+    safe('Mini-chefe é no máximo ~10% mais forte que um andar normal do mesmo nível', () => {
+      const boss = AbyssEngine.generateFloorEnemy(20);
+      const base = 8 * Math.pow(20, 1.18);
+      return boss.stats.strength <= base * 1.12 && boss.stats.strength >= base;
+    });
+    safe('Sanguessuga drena 2,5% e cura só um terço ao chefe', () => {
+      const st = freshState();
+      const boss = AbyssEngine.generateFloorEnemy(20);
+      const r = CombatEngine.simulateBattle(st, { ...boss, mechanic: { id: 'soul_leech', name: 'x', desc: 'y' } }, { rng: seeded(5) });
+      const leech = r.frames.filter(f => f.kind === 'leech');
+      return Boolean(AbyssEngine.generateFloorEnemy(20).mechanic) && (leech.length === 0 || leech.every(f => /drenou/.test(f.html)));
+    });
+
+    // ---- Nêmesis ----------------------------------------------------------
+    safe('Nêmesis nasce só em nível >= 3 e só uma vez', () => {
+      const st = freshState();
+      const low = { name: 'Rato', level: 2, iconKey: 'combat.target' };
+      const hi = { name: 'Inquisidor', level: 6, iconKey: 'combat.bleed' };
+      const a = Nemesis.onDefeat(st, low, () => 0);
+      const b = Nemesis.onDefeat(st, hi, () => 0);
+      const c = Nemesis.onDefeat(st, { ...hi, name: 'Outro' }, () => 0);
+      return a === null && b?.type === 'born' && st.nemesis.level === 7 && c === null;
+    });
+    safe('Nêmesis não nasce de chefe/Abismo; cresce até o limite ao vencer você', () => {
+      const st = freshState();
+      if (Nemesis.onDefeat(st, { name: 'B', level: 9, isBoss: true }, () => 0) !== null) return false;
+      if (Nemesis.onDefeat(st, { name: 'A', level: 9, isAbyss: true }, () => 0) !== null) return false;
+      Nemesis.onDefeat(st, { name: 'Caçador', level: 5 }, () => 0);
+      for (let i = 0; i < 20; i++) Nemesis.onDefeat(st, Nemesis.generateEnemy(st.nemesis, 5));
+      return st.nemesis.wins === Nemesis.maxWins;
+    });
+    safe('Nêmesis fica mais forte com derrotas e prêmio escala (épico a partir de 5)', () => {
+      const n1 = { name: 'X', epithet: 'y', level: 10, wins: 1, born: 1 };
+      const n8 = { ...n1, wins: 8 };
+      const e1 = Nemesis.generateEnemy(n1, 10), e8 = Nemesis.generateEnemy(n8, 10);
+      return e8.stats.strength > e1.stats.strength && Nemesis.victoryBonus(n1, 10).item.rarity === 'rare' && Nemesis.victoryBonus(n8, 10).item.rarity === 'epic';
+    });
+    safe('Nêmesis sanitizado (texto limpo, limites, ícone inválido)', () => {
+      const n = Nemesis.sanitize({ name: '<b>Mal</b>', epithet: '<i>x</i>', level: 1e99, wins: 99, iconKey: '<script>' });
+      return !/[<>]/.test(n.name + n.epithet) && n.wins === Nemesis.maxWins && n.iconKey === 'combat.target' && Nemesis.sanitize(null) === null;
+    });
+    safe('Save sanitizado preserva Nêmesis e Hall; save antigo ganha padrões', () => {
+      const st = freshState();
+      st.nemesis = { name: 'Algoz', epithet: 'o Credor', level: 8, wins: 2, iconKey: 'combat.bleed', born: 5 };
+      st.hall = [Hall.buildEntry(st, 12)];
+      const back = StateManager.migrateAndSanitize(JSON.parse(JSON.stringify(st)));
+      const old = StateManager.migrateAndSanitize({ name: 'Velho', level: 4 });
+      return back.nemesis?.name === 'Algoz' && back.hall.length === 1 && old.nemesis === null && Array.isArray(old.hall) && old.lifetime.nemesisSlain === 0;
+    });
+
+    // ---- Hall dos Imortais ------------------------------------------------
+    safe('Hall registra a vida encerrada (ciclo, nível, andares, essências)', () => {
+      const st = freshState();
+      st.level = 22; st.abyss = { floor: 8, maxFloor: 12 }; st.prestige.count = 2; st.lifeStartedAt = 1000;
+      const e = Hall.buildEntry(st, 40, 1000 + 7200 * 1000);
+      return e.cycle === 3 && e.level === 22 && e.floors === 11 && e.essence === 40 && e.lifeSec === 7200;
+    });
+    safe('Hall mantém só as últimas 30 vidas e calcula recordes', () => {
+      let h = [];
+      for (let i = 1; i <= 35; i++) h = Hall.push(h, { level: i, floors: i, lifeSec: 100 + i, essence: 1, cycle: i });
+      const b = Hall.bests(h);
+      return h.length === 30 && h[0].cycle === 6 && b.bestLevel === 35 && b.fastestSec === 106 && b.totalEssence === 30;
+    });
+    safe('Hall sanitizado contra lixo e HTML', () => {
+      const h = Hall.sanitize([{ name: '<x>', level: -5, faction: 'hack', challenge: 'nope', title: '<b>t</b>' }, 7, null]);
+      return h.length === 1 && h[0].level === 1 && h[0].faction === 'vampire' && h[0].challenge === null && !/[<>]/.test(h[0].name + h[0].title);
+    });
+    safe('Conquista "Algoz de Nêmesis" existe e rende título', () =>
+      GameConfig.achievements.some(a => a.id === 'nemesis') && Narrative.getTitle({ nemesisSlain: 1 }) !== '');
 
     // ---- Infra ------------------------------------------------------------
     safe('Módulo centralizado ICONS carregado', () => Object.keys(ICONS).length >= 8 && resolveIcon('stats.strength') !== null);

@@ -69,11 +69,14 @@ export const CombatEngine = {
     const frames = [];
     const push = (html, kind = 'info') => frames.push({ html, kind, pHp: Math.max(0, Math.floor(pHp)), eHp: Math.max(0, Math.floor(eHp)) });
 
-    const tag = enemy.isBoss
+    const tag = (enemy.isBoss || enemy.isNemesis)
       ? `${iconHTML('combat.boss', { size: 'xs', tone: 'gold' })}<strong>[${escapeHtml(enemy.tier)}]</strong> `
       : `${iconHTML('nav.hunt', { size: 'xs' })}`;
-    push(`${tag}<strong>${pName}</strong> (HP ${fmt(pHp)}) vs <strong>${eName}</strong> (HP ${fmt(eHp)})`, enemy.isBoss ? 'boss' : 'info');
+    push(`${tag}<strong>${pName}</strong> (HP ${fmt(pHp)}) vs <strong>${eName}</strong> (HP ${fmt(eHp)})`, (enemy.isBoss || enemy.isNemesis) ? 'boss' : 'info');
 
+    if (withLore && enemy.isNemesis) {
+      Narrative.nemesisIntro(enemy, rng).forEach(line => push(`<span class="log-lore">${escapeHtml(line)}</span>`, 'lore'));
+    }
     if (withLore && enemy.isBoss) {
       Narrative.bossIntro(enemy, rng).forEach(line => push(`<span class="log-lore">${escapeHtml(line)}</span>`, 'lore'));
     }
@@ -173,9 +176,9 @@ export const CombatEngine = {
 
       // Sanguessuga Abissal
       if (enemy.mechanic?.id === 'soul_leech' && pHp > 0) {
-        const drain = SafeMath.int(pProfile.maxHp * 0.08, 1);
+        const drain = SafeMath.int(pProfile.maxHp * 0.025, 1);
         pHp = Math.max(0, pHp - drain);
-        eHp = Math.min(eProfile.maxHp, eHp + drain);
+        eHp = Math.min(eProfile.maxHp, eHp + Math.floor(drain / 3));
         push(`<span class="log-bleed">${iconHTML('factions.vampire', { size: 'xs', tone: 'crimson' })}Sanguessuga Abissal drenou ${fmt(drain)} HP!</span>`, 'leech');
       }
 

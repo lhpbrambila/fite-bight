@@ -254,7 +254,8 @@ export const GameConfig = {
     { id: 'kills', name: 'Ceifador da Noite', statKey: 'totalKills', tiers: [50, 250, 1000, 5000], iconKey: 'nav.hunt' },
     { id: 'gold',  name: 'Magnata Sombrio',   statKey: 'totalGoldEarned', tiers: [5000, 100000, 2500000, 50000000], iconKey: 'currency.gold' },
     { id: 'abyss', name: 'Andarilho do Abismo',statKey: 'maxAbyssFloor', tiers: [10, 25, 50, 100], iconKey: 'subtabs.abyss' },
-    { id: 'exped', name: 'Mestre de Expedições',statKey: 'expeditionsCompleted', tiers: [3, 15, 50, 150], iconKey: 'domain.expedition' }
+    { id: 'exped', name: 'Mestre de Expedições',statKey: 'expeditionsCompleted', tiers: [3, 15, 50, 150], iconKey: 'domain.expedition' },
+    { id: 'nemesis', name: 'Algoz de Nêmesis', statKey: 'nemesisSlain', tiers: [1, 5, 15, 40], iconKey: 'combat.boss' }
   ],
 
   // 6. HABILIDADES, FACÇÕES, ESCONDERIJO & RARIDADES

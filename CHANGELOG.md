@@ -1,4 +1,12 @@
-# Noctis Dominion — V5 (correções, balanceamento e imersão)
+# Noctis Dominion — V5.1
+
+## Novidades da V5.1
+- **Mini-chefe do andar 20 corrigido**: o Guardião tinha ~2× o poder de um andar normal e a *Sanguessuga Abissal* drenava 8% do seu HP por turno curando o chefe por inteiro (parede de ~0% de vitória). Agora: chefes de Abismo têm +10% de atributos (antes +55%) e a Sanguessuga drena 2,5% do HP máximo e cura só um terço ao chefe. Simulação (build base, sem Forja/Prestígio): andar 20 ≈ 48% de vitória (antes 0%); andares vizinhos seguem entre 80% e 99%.
+- **Nêmesis**: ao perder uma caçada comum (nível ≥ 3) pode nascer (35%) um rival moldado no inimigo que o derrotou. Cada derrota para ele o fortalece (até 8) e ele escala com seu nível. Vencê-lo rende ouro triplo, Sucata, Fragmentos Lunares e equipamento Raro/Épico, além da conquista *Algoz de Nêmesis* (com títulos). Custa 30 de energia, aparece na aba Combate e some no Despertar.
+- **Hall dos Imortais** (Despertar → Hall): cada Despertar grava a lenda da vida encerrada (ciclo, nível, andares, chefes, tempo de vida, essências, título, desafio) e mostra recordes. Guarda as últimas 30 vidas; vai junto com o save e a nuvem.
+- Save sanitiza os novos campos; saves antigos ganham valores padrão. 54 testes automáticos.
+
+# V5 — correções, balanceamento e imersão
 
 Vínculo com o Supabase **preservado** (mesma URL/chave, mesma tabela `player_saves`, mesmo payload). Saves antigos (v4) migram automaticamente para v5.
 

@@ -20,6 +20,8 @@ import { UI } from './ui.js';
 import { SafeMath, escapeHtml } from './utils.js';
 import { CloudSync } from './supabase.js';
 import { Narrative } from './narrative.js';
+import { Nemesis } from './nemesis.js';
+import { Hall } from './hall.js';
 import { FX } from './fx.js';
 import { decideSync, detectDrift, summarizeSave, SYNC_REASON_TEXT } from './sync.js';
 
@@ -118,6 +120,8 @@ function appendFrame(res, html, kind = 'info') {
   res.logs.push(html);
 }
 
+const safeNem = (n) => ({ ...n, name: escapeHtml(n.name), epithet: escapeHtml(n.epithet) });
+
 function executeSingleBattle(enemy, { milestoneBoss = false, abyss = false } = {}) {
   const s = StateManager.state;
   const res = CombatEngine.simulateBattle(s, enemy);
@@ -142,6 +146,21 @@ function executeSingleBattle(enemy, { milestoneBoss = false, abyss = false } = {
       }
     }
 
+    if (enemy.isNemesis && s.nemesis) {
+      const nem = s.nemesis;
+      const bonus = Nemesis.victoryBonus(nem, enemy.level);
+      const extraGold = res.rewardGold * (bonus.goldMult - 1);
+      addGold(extraGold);
+      s.materials.scrap += bonus.scrap;
+      s.materials.lunarShards += bonus.shards;
+      const r = WorldSystems.addToBag(s, bonus.item);
+      s.lifetime.nemesisSlain += 1;
+      s.nemesis = null;
+      res.nemesisEvent = { type: 'slain' };
+      appendFrame(res, `<span class="log-lore">${escapeHtml(Narrative.nemesisSlain(nem))}</span>`, 'lore');
+      appendFrame(res, `<span class="log-drop">Espólios do Nêmesis: +${SafeMath.formatNumber(extraGold)} Ouro, +${bonus.scrap} Sucata, +${bonus.shards} Frag. Lunares e ${escapeHtml(bonus.item.name)} (${escapeHtml(bonus.item.rarityName)})${r.stored ? '' : ' — sucatado (Bolsa cheia)'}!</span>`, 'drop');
+    }
+
     if (milestoneBoss) {
       s.bossesDefeated += 1;
       Game.currentBoss = Generators.generateMilestoneBoss(s.bossesDefeated);
@@ -159,6 +178,13 @@ function executeSingleBattle(enemy, { milestoneBoss = false, abyss = false } = {
     }
   } else {
     res.levelUps += grantXp(res.rewardXp).gained;
+    if (!abyss && !milestoneBoss) {
+      const ev = Nemesis.onDefeat(s, enemy);
+      if (ev) {
+        res.nemesisEvent = ev;
+        appendFrame(res, `<span class="log-bleed">${ev.type === 'born' ? Narrative.nemesisBorn(safeNem(ev.nemesis)) : Narrative.nemesisGrew(safeNem(ev.nemesis))}</span>`, 'lore');
+      }
+    }
   }
 
   if (res.levelUps > 0) {
@@ -171,6 +197,8 @@ function afterBattle(res) {
   FX.play(res.won ? 'win' : 'lose');
   if (res.won) FX.vibrate(40); else FX.vibrate([60, 40, 90]);
   if (res.droppedItem && !res.bagFull) setTimeout(() => FX.play('drop'), 220);
+  if (res.nemesisEvent?.type === 'born') { UI.showToast('Um Nêmesis nasceu! Veja na aba Combate.'); FX.play('boss'); }
+  if (res.nemesisEvent?.type === 'slain') UI.showToast('Nêmesis derrotado! Espólios coletados.');
   if (res.levelUps > 0) {
     UI.showToast(`Nível ${StateManager.state.level}! HP e Energia restaurados.`);
     setTimeout(() => FX.play('levelup'), 350);
@@ -306,7 +334,12 @@ function safeTick() {
 // ============================================================================
 function performPrestigeReset(essenceGain, challengeId) {
   const old = StateManager.state;
+  const hall = old.level >= 5 || essenceGain > 0
+    ? Hall.push(old.hall, Hall.buildEntry(old, essenceGain))
+    : old.hall;
   const fresh = StateManager.createDefaultState(old.name, old.faction);
+  fresh.hall = hall;
+  fresh.nemesis = null; // o Despertar apaga o rancor
   fresh.prestige = {
     ...old.prestige,
     count: old.prestige.count + (essenceGain > 0 ? 1 : 0),
@@ -644,6 +677,13 @@ function buildCallbacks() {
         s.currentEnergy -= cost;
         s.lastBossAttempt = nowSec;
       });
+    },
+
+    onFightNemesis() {
+      const s = StateManager.state;
+      const cost = Nemesis.energyCost();
+      if (!s.nemesis || s.currentEnergy < cost || s.activity.type !== 'idle') return;
+      startBattle(Nemesis.generateEnemy(s.nemesis, s.level), {}, () => { s.currentEnergy -= cost; });
     },
 
     onFightAbyss() {
