@@ -31,6 +31,12 @@ export const GameConfig = {
     bossCooldownSec: 600,
     autoHuntMaxRuns: 5,
 
+    // Tônico de Energia: saturação (evita subir de nível só comprando energia)
+    energyPotionMaxPerWindow: 3,
+    energyPotionWindowSec: 8 * 3600,
+    energyPotionFalloff: [1, 0.7, 0.4],
+    energyPotionBagCap: 4,
+
     // Forja & Recrutamento
     maxUpgradeLevel: 20,
     upgradeStatPerLevel: 0.08,
@@ -300,6 +306,6 @@ export const GameConfig = {
   consumables: [
     { id: 'pot_hp_small', type: 'consumable', effect: 'heal_hp', amountPct: 0.50, name: 'Elixir Carmesim Menor', iconKey: 'items.potionSmall', desc: 'Restaura 50% do HP máximo.', price: 45 },
     { id: 'pot_hp_full',  type: 'consumable', effect: 'heal_hp', amountPct: 1.0,  name: 'Essência Vital Pura',   iconKey: 'items.potionFull',  desc: 'Restaura 100% do HP máximo.', price: 95 },
-    { id: 'pot_energy',   type: 'consumable', effect: 'restore_energy', amountFlat: 50, name: 'Tônico da Lua Negra', iconKey: 'items.tonic', desc: 'Restaura +50 de Energia.', price: 80 }
+    { id: 'pot_energy',   type: 'consumable', effect: 'restore_energy', amountFlat: 50, name: 'Tônico da Lua Negra', iconKey: 'items.tonic', desc: 'Restaura até +50 de Energia. O efeito cai a cada uso seguido (100% → 70% → 40%) e só 3 podem ser usados a cada 8 h.', price: 80 }
   ]
 };

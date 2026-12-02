@@ -8,6 +8,7 @@ import { Formulas } from './formulas.js';
 import { AbyssEngine } from './abyss.js';
 import { CombatEngine } from './combat.js';
 import { WorldSystems } from './systems.js';
+import { Generators } from './generators.js';
 import { StateManager, sanitizeItem } from './state.js';
 import { Narrative } from './narrative.js';
 import { decideSync, detectDrift } from './sync.js';
@@ -348,6 +349,44 @@ export const Diagnostics = {
     });
     safe('Conquista "Algoz de Nêmesis" existe e rende título', () =>
       GameConfig.achievements.some(a => a.id === 'nemesis') && Narrative.getTitle({ nemesisSlain: 1 }) !== '');
+
+    // ---- Alvos de caça e Tônico de Energia --------------------------------
+    safe('"Novos Alvos" sorteia nomes diferentes e sempre devolve 3 alvos', () => {
+      const first = Generators.generateHuntTargets(10, seeded(1));
+      const names = first.map(t => t.name);
+      const again = Generators.generateHuntTargets(10, seeded(2), names);
+      return first.length === 3 && again.length === 3 && again.every((t, i) => t.name !== names[i]);
+    });
+    safe('Alvos têm variedade (afixos) e atributos válidos', () => {
+      let withAffix = 0, ok = true;
+      for (let i = 0; i < 60; i++) Generators.generateHuntTargets(8, seeded(i)).forEach(t => {
+        if (t.affix) withAffix++;
+        if (!(t.stats.strength > 0 && t.stats.defense > 0 && t.stats.agility > 0 && t.stats.vitality > 0)) ok = false;
+      });
+      return ok && withAffix > 20 && withAffix < 140;
+    });
+    safe('Tônico: efeito cai 100% → 70% → 40% e bloqueia no 4º uso', () => {
+      const st = freshState(); const tonic = GameConfig.consumables.find(c => c.id === 'pot_energy');
+      const now = 1_000_000_000_000; const out = [];
+      for (let i = 0; i < 4; i++) { st.currentEnergy = 0; out.push(WorldSystems.useEnergyPotion(st, tonic, 100, now + i * 1000)); }
+      return out[0].gained === 50 && out[1].gained === 35 && out[2].gained === 20 && out[3].ok === false && out[3].reason === 'saturated';
+    });
+    safe('Tônico: janela renova após 8 h e não consome com energia cheia', () => {
+      const st = freshState(); const tonic = GameConfig.consumables.find(c => c.id === 'pot_energy');
+      const t0 = 2_000_000_000_000;
+      for (let i = 0; i < 3; i++) { st.currentEnergy = 0; WorldSystems.useEnergyPotion(st, tonic, 100, t0); }
+      st.currentEnergy = 0;
+      const later = WorldSystems.useEnergyPotion(st, tonic, 100, t0 + 8 * 3600 * 1000 + 1);
+      st.currentEnergy = 100;
+      const full = WorldSystems.useEnergyPotion(st, tonic, 100, t0 + 8 * 3600 * 1000 + 5);
+      return later.ok && later.gained === 50 && full.ok === false && full.reason === 'full' && st.potionFatigue.count === 1;
+    });
+    safe('Preço do Tônico escala com o nível; fadiga é sanitizada', () => {
+      const p1 = Generators.generateShopStock(1).find(i => i.effect === 'restore_energy').price;
+      const p30 = Generators.generateShopStock(30).find(i => i.effect === 'restore_energy').price;
+      const back = StateManager.migrateAndSanitize({ potionFatigue: { windowStart: 'x', count: 9999 } });
+      return p30 > p1 * 2 && back.potionFatigue.count === 50 && back.potionFatigue.windowStart === 0;
+    });
 
     // ---- Infra ------------------------------------------------------------
     safe('Módulo centralizado ICONS carregado', () => Object.keys(ICONS).length >= 8 && resolveIcon('stats.strength') !== null);

@@ -656,3 +656,10 @@ nav.bottom-nav { padding-bottom: env(safe-area-inset-bottom); }
 .hall-bests div { background: var(--bg-elevated); border-radius: 8px; padding: 6px 4px; text-align: center; font-size: .62rem; color: var(--text-secondary); display: flex; flex-direction: column; gap: 2px; }
 .hall-bests strong { color: var(--accent-secondary); font-size: .8rem; }
 .hall-entry { margin-bottom: 8px; }
+
+/* V5.2 */
+.btn.selected, .exp-dur-btn.selected { border-color: var(--accent-primary); background: rgba(220, 38, 38, .18); color: var(--text-primary); box-shadow: 0 0 0 1px var(--accent-primary) inset; font-weight: 700; }
+body.faction-werewolf .btn.selected { background: rgba(217, 119, 6, .2); }
+.exp-picked { font-size: .78rem; color: var(--accent-secondary); margin-bottom: 4px; }
+.target-affix { font-size: .62rem; text-transform: uppercase; padding: 2px 6px; border-radius: 4px; background: rgba(168,85,247,.2); color: #d8b4fe; margin-left: 4px; }
+#hunt-targets-list.pulse-highlight { animation: pulseGlow .55s ease-out; }

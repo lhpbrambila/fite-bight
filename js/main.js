@@ -636,8 +636,12 @@ function buildCallbacks() {
     },
 
     onRefreshTargets() {
-      Game.huntTargets = Generators.generateHuntTargets(StateManager.state.level);
+      const old = Game.huntTargets.map(t => t.name);
+      Game.huntTargets = Generators.generateHuntTargets(StateManager.state.level, Math.random, old);
+      FX.play('click');
       refreshUI();
+      UI.triggerPulse('hunt-targets-list');
+      UI.showToast('Novos alvos avistados nas sombras.');
     },
 
     onAutoHunt() {
@@ -720,6 +724,10 @@ function buildCallbacks() {
       const item = s.shopStock[idx];
       if (!item || s.gold < item.price) return;
       if (WorldSystems.isBagFull(s)) { UI.showToast('Bolsa cheia! Venda ou sucate algo antes.'); return; }
+      if (item.effect === 'restore_energy' && s.inventory.filter(i => i.effect === 'restore_energy').length >= GameConfig.curves.energyPotionBagCap) {
+        UI.showToast(`Você já carrega ${GameConfig.curves.energyPotionBagCap} tônicos. Use ou venda um antes.`);
+        return;
+      }
       s.gold -= item.price;
       s.inventory.push({ ...item, uid: `inv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}` });
       if (item.type !== 'consumable') s.shopStock.splice(idx, 1);
@@ -769,8 +777,19 @@ function buildCallbacks() {
         s.currentHp = Math.min(combat.maxHp, s.currentHp + Math.ceil(combat.maxHp * item.amountPct));
         FX.play('heal');
       } else if (item.effect === 'restore_energy') {
-        s.currentEnergy = Math.min(Formulas.getMaxEnergy(s), s.currentEnergy + item.amountFlat);
+        const r = WorldSystems.useEnergyPotion(s, item, Formulas.getMaxEnergy(s));
+        if (!r.ok) {
+          UI.showToast(r.reason === 'full'
+            ? 'Sua energia já está cheia.'
+            : `Você está saturado de tônicos. Volte em ${Math.ceil(r.resetsInSec / 60)} min.`);
+          return;
+        }
         FX.play('heal');
+        UI.showToast(`${item.name}: +${r.gained} Energia (${Math.round(r.mult * 100)}% do efeito).`);
+        s.inventory.splice(idx, 1);
+        StateManager.save();
+        refreshUI();
+        return;
       }
       s.inventory.splice(idx, 1);
       StateManager.save();

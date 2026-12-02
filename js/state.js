@@ -32,7 +32,7 @@ export function sanitizeItem(raw) {
 
   if (raw.type === 'consumable') {
     const tpl = GameConfig.consumables.find(c => c.id === raw.id);
-    return tpl ? { ...tpl, uid: safeUid(raw.uid, 'inv') } : null;
+    return tpl ? { ...tpl, price: SafeMath.int(raw.price ?? tpl.price, tpl.price, tpl.price * 20), uid: safeUid(raw.uid, 'inv') } : null;
   }
   if (raw.type !== 'equipment' || !SLOTS.includes(raw.slot)) return null;
 
@@ -159,6 +159,7 @@ export const StateManager = {
 
       nemesis: null,
       hall: [],
+      potionFatigue: { windowStart: 0, count: 0 },
       lifeStartedAt: now,
 
       lifetime: {
@@ -454,6 +455,10 @@ export const StateManager = {
       },
       challenges: { active: activeChallenge, completed },
 
+      potionFatigue: {
+        windowStart: Math.min(now, SafeMath.int(src.potionFatigue?.windowStart, 0, 1e15)),
+        count: SafeMath.int(src.potionFatigue?.count, 0, 50)
+      },
       nemesis: Nemesis.sanitize(src.nemesis),
       hall: Hall.sanitize(src.hall),
       lifeStartedAt: Math.min(now, SafeMath.int(src.lifeStartedAt || now, 0, 1e15)),

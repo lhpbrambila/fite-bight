@@ -1,3 +1,9 @@
+# Noctis Dominion — V5.2
+- **Novos Alvos** agora realmente muda a lista: 12 inimigos (4 por faixa de dificuldade), nível e atributos com variação, e **afixos** (Blindado, Frenético, Espectral, Titânico) que alteram o perfil do inimigo e dão escolha tática. O sorteio evita repetir os nomes da rodada anterior e há aviso + animação.
+- **Expedições**: o tempo escolhido (2/8/24 h) fica destacado no botão, o resumo mostra "Duração selecionada", o horário estimado de retorno (e a duração real com o bônus do esquadrão), e o botão de envio informa a duração.
+- **Energia comprada deixou de ser atalho para subir de nível**: o Tônico da Lua Negra agora tem saturação (efeito 100% → 70% → 40%; máximo de 3 usos a cada 8 h, janela a partir do 1º uso), preço que cresce com o nível (+6%/nível), limite de 4 tônicos na Bolsa e não é consumido com energia cheia. A aba Loja/Bolsa mostra o estado da saturação.
+- 59 testes automáticos.
+
 # Noctis Dominion — V5.1
 
 ## Novidades da V5.1

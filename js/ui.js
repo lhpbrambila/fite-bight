@@ -553,8 +553,8 @@ export const UI = {
         card.className = 'target-card';
         card.innerHTML = `
           <div>
-            <div class="target-name">${iconHTML(t.iconKey || 'combat.target', { size: 'sm' })} ${escapeHtml(t.name)} <span class="target-tier">${escapeHtml(t.tier)}</span></div>
-            <div class="target-sub">Nv ${t.level} (${escapeHtml(t.difficultyLabel)}) • FOR ${fmt(t.stats.strength)} | DEF ${fmt(t.stats.defense)}</div>
+            <div class="target-name">${iconHTML(t.iconKey || 'combat.target', { size: 'sm' })} ${escapeHtml(t.name)} <span class="target-tier">${escapeHtml(t.tier)}</span>${t.affix ? ` <span class="target-affix">${escapeHtml(t.affix)}</span>` : ''}</div>
+            <div class="target-sub">Nv ${t.level} (${escapeHtml(t.difficultyLabel)}) • FOR ${fmt(t.stats.strength)} | DEF ${fmt(t.stats.defense)} | AGI ${fmt(t.stats.agility)} | VIT ${fmt(t.stats.vitality)}</div>
           </div>
           <button class="btn btn-primary btn-sm" data-need data-idle="1" data-need-energy="${cost}">${iconHTML('nav.hunt', { size: 'xs' })} Caçar</button>`;
         card.querySelector('button').addEventListener('click', () => this.cb.onHuntTarget(t));
@@ -806,14 +806,21 @@ export const UI = {
     const region = GameConfig.expeditionRegions.find(r => r.id === this.selectedExpRegion);
     const d = WorldSystems.getExpeditionDurations(this.selectedExpHours, squad);
     const risky = region && squad.length > 0 && power < region.reqPower;
+    const back = new Date(Date.now() + d.durationSec * 1000).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    const hLabel = `${this.selectedExpHours} h`;
+    const real = squad.length && d.durationSec !== d.nominalSec
+      ? ` (real: ${hms(d.durationSec)} com o bônus do esquadrão)` : '';
     const el = $('ui-squad-power');
     if (el) {
-      el.innerHTML = `Esquadrão: ${squad.length}/${GameConfig.curves.maxSquadSize} • Poder: ${power}${region ? ` / ${region.reqPower}` : ''}
-        ${squad.length ? ` • Duração: ${hms(d.durationSec)}` : ''}
+      el.innerHTML = `<div class="exp-picked">Duração selecionada: <strong>${hLabel}</strong> • retorno ≈ ${back}${real}</div>
+        Esquadrão: ${squad.length}/${GameConfig.curves.maxSquadSize} • Poder: ${power}${region ? ` / ${region.reqPower}` : ''}
         ${risky ? '<div class="warn-line">Poder abaixo do recomendado: menos recompensa e risco de ferimentos.</div>' : ''}`;
     }
     const b = $('btn-start-expedition');
-    if (b) b.disabled = squad.length === 0;
+    if (b) {
+      b.disabled = squad.length === 0;
+      b.textContent = squad.length === 0 ? 'Escale ao menos 1 seguidor' : `Enviar Esquadrão por ${hLabel}`;
+    }
   },
 
   updateExpeditionPanel(now) {
@@ -936,7 +943,11 @@ export const UI = {
     list.innerHTML = '';
 
     const cap = WorldSystems.getBagCapacity();
-    const bagLine = `<div class="bag-line ${state.inventory.length >= cap ? 'full' : ''}">${iconHTML('subtabs.inventory', { size: 'xs' })} Bolsa: <strong>${state.inventory.length}/${cap}</strong></div>`;
+    const tonic = WorldSystems.getEnergyPotionStatus(state);
+    const tonicTxt = tonic.left === 0
+      ? `Tônicos: saturado — renova em ${Math.ceil(tonic.resetsInSec / 60)} min`
+      : `Tônicos: ${tonic.used}/${tonic.max} usados (próximo: ${Math.round(tonic.mult * 100)}% do efeito${tonic.used > 0 ? `, renova em ${Math.ceil(tonic.resetsInSec / 60)} min` : ''})`;
+    const bagLine = `<div class="bag-line ${state.inventory.length >= cap ? 'full' : ''}">${iconHTML('subtabs.inventory', { size: 'xs' })} Bolsa: <strong>${state.inventory.length}/${cap}</strong> • ${iconHTML('items.tonic', { size: 'xs', tone: 'energy' })} ${tonicTxt}</div>`;
 
     if (sub === 'shop') {
       list.insertAdjacentHTML('beforeend', bagLine);

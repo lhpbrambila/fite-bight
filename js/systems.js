@@ -38,6 +38,32 @@ export const WorldSystems = {
     return this.getMoonInfo(nowMs).phase;
   },
 
+  // ---------------------------------------------------------------- TÔNICO DE ENERGIA
+  /** Saturação em janela móvel: começa no 1º uso e dura energyPotionWindowSec. */
+  getEnergyPotionStatus(state, nowMs = Date.now()) {
+    const c = GameConfig.curves;
+    const f = state.potionFatigue || { windowStart: 0, count: 0 };
+    const winMs = c.energyPotionWindowSec * 1000;
+    const active = f.windowStart > 0 && (nowMs - f.windowStart) < winMs;
+    const used = active ? f.count : 0;
+    const left = Math.max(0, c.energyPotionMaxPerWindow - used);
+    const mult = left === 0 ? 0 : (c.energyPotionFalloff[used] ?? c.energyPotionFalloff[c.energyPotionFalloff.length - 1]);
+    return { used, left, max: c.energyPotionMaxPerWindow, mult, resetsInSec: active ? Math.ceil((f.windowStart + winMs - nowMs) / 1000) : 0 };
+  },
+
+  /** Aplica um Tônico. Retorna { ok, gained, reason }. Só consome se houver efeito. */
+  useEnergyPotion(state, item, maxEnergy, nowMs = Date.now()) {
+    const st = this.getEnergyPotionStatus(state, nowMs);
+    if (st.left === 0) return { ok: false, gained: 0, reason: 'saturated', resetsInSec: st.resetsInSec };
+    const room = maxEnergy - state.currentEnergy;
+    if (room < 1) return { ok: false, gained: 0, reason: 'full' };
+    const gained = Math.min(room, Math.max(1, Math.round(item.amountFlat * st.mult)));
+    state.currentEnergy += gained;
+    const active = st.used > 0;
+    state.potionFatigue = { windowStart: active ? state.potionFatigue.windowStart : nowMs, count: st.used + 1 };
+    return { ok: true, gained, mult: st.mult };
+  },
+
   // ---------------------------------------------------------------- CLÃ
   getMaxClanSlots(state) {
     const upgSlots = (state.prestige?.upgrades?.clanExpansion || 0) * GameConfig.prestige.upgrades.clanExpansion.slotsPerLevel;

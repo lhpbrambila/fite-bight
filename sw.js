@@ -1,7 +1,7 @@
 // Noctis Dominion — Service Worker (V5)
 // Estratégia: assets locais em stale-while-revalidate; CDN do Supabase em cache de runtime;
 // chamadas ao supabase.co NUNCA são interceptadas (sempre rede, sem cache de dados de conta).
-const CACHE_NAME = 'noctis-dominion-v6';
+const CACHE_NAME = 'noctis-dominion-v7';
 const ASSETS = [
   './', './index.html', './manifest.json',
   './css/style.css', './css/icons.css',

@@ -6,11 +6,36 @@
 import { GameConfig } from './config.js';
 import { SafeMath } from './utils.js';
 
-const ENEMY_ARCHETYPES = [
-  { name: 'Sentinela Profanada', tier: 'Comum', iconKey: 'combat.target', mult: 0.85 },
-  { name: 'Caçador das Sombras', tier: 'Elite', iconKey: 'domain.scout', mult: 1.05 },
-  { name: 'Inquisidor Carmesim', tier: 'Veterano', iconKey: 'combat.bleed', mult: 1.25 }
+// Três faixas de dificuldade; cada "Novos Alvos" sorteia um inimigo de cada faixa.
+const ENEMY_POOLS = [
+  [
+    { name: 'Sentinela Profanada', tier: 'Comum', iconKey: 'combat.target', mult: 0.85 },
+    { name: 'Coveiro Sem Alma', tier: 'Comum', iconKey: 'combat.target', mult: 0.82 },
+    { name: 'Cultista Aprendiz', tier: 'Comum', iconKey: 'combat.bleed', mult: 0.88 },
+    { name: 'Corvo Esfomeado', tier: 'Comum', iconKey: 'combat.target', mult: 0.80 }
+  ],
+  [
+    { name: 'Caçador das Sombras', tier: 'Elite', iconKey: 'domain.scout', mult: 1.05 },
+    { name: 'Bruxa do Pântano', tier: 'Elite', iconKey: 'combat.bleed', mult: 1.08 },
+    { name: 'Gárgula Rachada', tier: 'Elite', iconKey: 'combat.target', mult: 1.02 },
+    { name: 'Matador de Aluguel', tier: 'Elite', iconKey: 'domain.scout', mult: 1.06 }
+  ],
+  [
+    { name: 'Inquisidor Carmesim', tier: 'Veterano', iconKey: 'combat.bleed', mult: 1.25 },
+    { name: 'Cavaleiro Herege', tier: 'Veterano', iconKey: 'combat.target', mult: 1.22 },
+    { name: 'Ceifador Errante', tier: 'Veterano', iconKey: 'combat.boss', mult: 1.28 },
+    { name: 'Matriarca das Cinzas', tier: 'Veterano', iconKey: 'combat.bleed', mult: 1.24 }
+  ]
 ];
+
+// Afixos mudam o perfil do inimigo (não a recompensa): dão escolha tática a cada rodada de alvos.
+const AFFIXES = [
+  { id: 'armored',  label: 'Blindado',  mods: { defense: 1.30, agility: 0.80 } },
+  { id: 'frenzied', label: 'Frenético', mods: { strength: 1.25, vitality: 0.85 } },
+  { id: 'ghostly',  label: 'Espectral', mods: { agility: 1.35, defense: 0.85 } },
+  { id: 'titanic',  label: 'Titânico',  mods: { vitality: 1.35, strength: 0.90 } }
+];
+const AFFIX_CHANCE = 0.45;
 
 const BOSS_ROSTER = [
   { name: 'Lorde Malakor', title: 'Soberano da Catedral Submersa', iconKey: 'combat.boss' },
@@ -83,32 +108,47 @@ export const Generators = {
   },
 
   generateShopStock(playerLevel) {
-    const stock = GameConfig.consumables.map(c => ({ ...c }));
+    const stock = GameConfig.consumables.map(c => ({
+      ...c,
+      price: c.effect === 'restore_energy' ? Math.round(c.price * (1 + SafeMath.int(playerLevel, 1) * 0.06)) : c.price
+    }));
     for (let i = 0; i < 4; i++) {
       stock.push(this.generateEquipment(playerLevel));
     }
     return stock;
   },
 
-  generateHuntTargets(playerLevel) {
+  generateHuntTargets(playerLevel, rng = Math.random, avoidNames = []) {
     const lvl = SafeMath.int(playerLevel, 1);
-    return ENEMY_ARCHETYPES.map((arch, idx) => {
-      const targetLvl = Math.max(1, lvl + idx - 1);
-      const base = SafeMath.int((5 + targetLvl * 3.2) * arch.mult, 3);
+    const avoid = new Set(avoidNames);
+    return ENEMY_POOLS.map((pool, idx) => {
+      const options = pool.filter(a => !avoid.has(a.name));
+      const list = options.length ? options : pool;
+      const arch = list[Math.floor(rng() * list.length) % list.length];
+      const jitter = idx > 0 && rng() < 0.35 ? 1 : 0;
+      const targetLvl = Math.max(1, lvl + idx - 1 + jitter);
+      const base = SafeMath.int((5 + targetLvl * 3.2) * arch.mult * (0.94 + rng() * 0.12), 3);
+      const stats = {
+        strength: base,
+        defense: SafeMath.int(base * 0.85, 2),
+        agility: SafeMath.int(base * 0.8, 2),
+        vitality: SafeMath.int(base * 1.1, 3)
+      };
+      let affix = null;
+      if (rng() < AFFIX_CHANCE) {
+        affix = AFFIXES[Math.floor(rng() * AFFIXES.length) % AFFIXES.length];
+        Object.entries(affix.mods).forEach(([k, m]) => { stats[k] = SafeMath.int(stats[k] * m, 2); });
+      }
       return {
-        id: `hunt_${idx}_${Date.now()}`,
+        id: `hunt_${idx}_${Date.now()}_${Math.floor(rng() * 1e6)}`,
         isBoss: false,
         name: arch.name,
         tier: arch.tier,
+        affix: affix ? affix.label : null,
         iconKey: arch.iconKey,
         level: targetLvl,
         difficultyLabel: idx === 0 ? 'Moderado' : (idx === 1 ? 'Desafiador' : 'Perigoso'),
-        stats: {
-          strength: base,
-          defense: SafeMath.int(base * 0.85, 2),
-          agility: SafeMath.int(base * 0.8, 2),
-          vitality: SafeMath.int(base * 1.1, 3)
-        }
+        stats
       };
     });
   },
