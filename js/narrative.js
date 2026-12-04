@@ -85,6 +85,7 @@ const TITLES = {
   gold:  ['Coletor de Moedas', 'Agiota das Sombras', 'Magnata Sombrio', 'Soberano do Tesouro Negro'],
   abyss: ['Curioso do Abismo', 'Andarilho do Véu', 'Habitante das Profundezas', 'Filho do Abismo'],
   exped: ['Batedor de Cinzas', 'Mestre de Expedições', 'Cartógrafo das Trevas', 'Senhor das Rotas Proibidas'],
+  arena: ['Duelista Noturno', 'Campeão de Becos', 'Terror do Ranking', 'Lenda Viva da Arena'],
   nemesis: ['Quem Não Esquece', 'Algoz de Rivais', 'Cobrador de Dívidas', 'Dono das Próprias Cicatrizes']
 };
 
@@ -113,6 +114,28 @@ export const Narrative = {
     return boss ? pick(boss.defeat, rng) : null;
   },
 
+  arenaIntro(enemy, faction, rng = Math.random) {
+    const foe = faction === 'werewolf' ? 'sanguessuga' : 'vira-lata';
+    return [pick([
+      `A multidão murmura. ${enemy.name} entra na arena, e o ar fica pesado.`,
+      `Um ${foe} de reputação aceita o desafio. Ninguém aposta barato.`,
+      `${enemy.name} não diz nada. Apenas mostra os dentes sob a luz das tochas.`
+    ], rng)];
+  },
+  arenaWin(enemy, rng = Math.random) {
+    return pick([
+      `${enemy.name} cai. O ranking vai ouvir o seu nome.`,
+      'A arena ruge. Mais um nome riscado da parede dos temidos.',
+      'Você limpa o sangue alheio e segue de cabeça erguida.'
+    ], rng);
+  },
+  arenaLose(enemy, rng = Math.random) {
+    return pick([
+      `${enemy.name} vence. A multidão não perdoa fraquezas.`,
+      'Você é arrastado para fora da arena. O orgulho dói mais que as feridas.',
+      'Derrota. Volte quando a lua estiver do seu lado.'
+    ], rng);
+  },
   nemesisBorn(nem) {
     return `${nem.name} sobreviveu ao duelo e guardou o seu cheiro. Nasce um Nêmesis: <strong>${nem.name}, ${nem.epithet}</strong>.`;
   },

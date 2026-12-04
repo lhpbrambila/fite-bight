@@ -663,3 +663,20 @@ body.faction-werewolf .btn.selected { background: rgba(217, 119, 6, .2); }
 .exp-picked { font-size: .78rem; color: var(--accent-secondary); margin-bottom: 4px; }
 .target-affix { font-size: .62rem; text-transform: uppercase; padding: 2px 6px; border-radius: 4px; background: rgba(168,85,247,.2); color: #d8b4fe; margin-left: 4px; }
 #hunt-targets-list.pulse-highlight { animation: pulseGlow .55s ease-out; }
+
+/* V5.3: Arena Noturna */
+.subtabs-5 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin-bottom: 10px; }
+.subtabs-5 #subtab-h-arena { grid-column: span 2; }
+.arena-card { border-color: rgba(220, 38, 38, .45); }
+.arena-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 8px; }
+.arena-stats div { background: var(--bg-elevated); border-radius: 8px; padding: 6px 4px; text-align: center; font-size: .62rem; color: var(--text-secondary); display: flex; flex-direction: column; gap: 2px; }
+.arena-stats strong { color: var(--accent-secondary); font-size: .85rem; }
+.arena-moon { font-size: .76rem; margin-top: 6px; }
+.arena-ranking { position: relative; max-height: 380px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+.arena-row { display: flex; align-items: center; gap: 8px; background: var(--bg-elevated); border: 1px solid var(--border-subtle); border-radius: 10px; padding: 8px; }
+.arena-row.me { border-color: var(--accent-secondary); background: rgba(251,191,36,.08); }
+.arena-pos { min-width: 34px; font-weight: 700; color: var(--accent-secondary); font-size: .8rem; }
+.arena-clan { font-size: .62rem; color: var(--text-muted); text-transform: uppercase; }
+.diff-easy { color: var(--success); } .diff-even { color: #fbbf24; } .diff-hard { color: #fb923c; } .diff-deadly { color: var(--danger); }
+.arena-log-row { font-size: .74rem; padding: 6px 0; border-bottom: 1px dashed rgba(255,255,255,.06); }
+.arena-log-row.lose strong { color: #fca5a5; }

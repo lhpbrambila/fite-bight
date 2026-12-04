@@ -14,6 +14,7 @@ import { Narrative } from './narrative.js';
 import { decideSync, detectDrift } from './sync.js';
 import { Nemesis } from './nemesis.js';
 import { Hall } from './hall.js';
+import { Arena } from './arena.js';
 import { ICONS, resolveIcon } from './icons.js';
 import { escapeHtml, cleanText, SafeMath } from './utils.js';
 
@@ -386,6 +387,108 @@ export const Diagnostics = {
       const p30 = Generators.generateShopStock(30).find(i => i.effect === 'restore_energy').price;
       const back = StateManager.migrateAndSanitize({ potionFatigue: { windowStart: 'x', count: 9999 } });
       return p30 > p1 * 2 && back.potionFatigue.count === 50 && back.potionFatigue.windowStart === 0;
+    });
+
+    // ---- Arena Noturna ----------------------------------------------------
+    safe('Arena: vampiros enfrentam lobisomens e vice-versa', () => {
+      const v = Arena.generateRivals('vampire', 123, 10);
+      const w = Arena.generateRivals('werewolf', 123, 10);
+      const wolfNames = ['Fenrir', 'Luna', 'Garrick', 'Brynja', 'Ragnar', 'Freya', 'Ulf', 'Skadi', 'Hrolf', 'Astrid', 'Bjorn', 'Thyra', 'Sköll', 'Ylva', 'Gunnar', 'Hild', 'Varg', 'Sigrid', 'Torvald', 'Embla', 'Rurik', 'Dagny', 'Orm', 'Revna'];
+      const isWolf = (r) => wolfNames.includes(r.name.split(' ')[0]);
+      return Arena.rivalFaction('vampire') === 'werewolf' && Arena.rivalFaction('werewolf') === 'vampire'
+        && v.every(isWolf) && w.every(r => !isWolf(r))
+        && Arena.toEnemy(v[0], 'vampire').iconKey === GameConfig.factions.werewolf.iconKey
+        && Arena.toEnemy(w[0], 'werewolf').iconKey === GameConfig.factions.vampire.iconKey;
+    });
+    safe('Arena: ranking determinístico, 40 rivais únicos, rating decrescente por posição', () => {
+      const a = Arena.generateRivals('vampire', 777, 12, 3), b = Arena.generateRivals('vampire', 777, 12, 3);
+      const other = Arena.generateRivals('vampire', 778, 12, 3);
+      const names = new Set(a.map(r => r.name));
+      return JSON.stringify(a) === JSON.stringify(b) && a.length === 40 && names.size === 40 && JSON.stringify(a) !== JSON.stringify(other)
+        && a[0].level > a[39].level && a[0].stats.strength > a[39].stats.strength;
+    });
+    safe('Arena: posição do jogador e standings coerentes', () => {
+      const st = Arena.createDefault(() => 0.5);
+      const rivals = Arena.generateRivals('vampire', st.serverSeed, 10, 0);
+      const list = Arena.standings(st, rivals, 'Eu', 10);
+      const me = list.find(e => e.isPlayer);
+      return list.length === 41 && me.rank === Arena.rankOf(st, rivals) && list.every((e, i) => e.rank === i + 1 && (i === 0 || list[i - 1].rating >= e.rating));
+    });
+    safe('Arena: Glória (Elo) premia vencer os fortes e pune perder para os fracos', () => {
+      const st = Arena.createDefault(); const fx = { gainMult: 1, lossMult: 1 };
+      const strong = { rating: 1800 }, weak = { rating: 600 };
+      const winStrong = Arena.gloryDelta(st, strong, true, fx), winWeak = Arena.gloryDelta(st, weak, true, fx);
+      const loseWeak = Arena.gloryDelta(st, weak, false, fx), loseStrong = Arena.gloryDelta(st, strong, false, fx);
+      return winStrong > winWeak && winWeak >= Arena.minWin && loseWeak < loseStrong && loseStrong <= -Arena.minLoss;
+    });
+    safe('Arena: lua da linhagem (favorece) e hostil (pune); +1 ataque só na lua favorável', () => {
+      const vFav = Arena.moonEffect('vampire', 'new_moon'), vOpp = Arena.moonEffect('vampire', 'full_moon');
+      const wFav = Arena.moonEffect('werewolf', 'full_moon'), wOpp = Arena.moonEffect('werewolf', 'new_moon');
+      return vFav.kind === 'favored' && vOpp.kind === 'opposed' && wFav.kind === 'favored' && wOpp.kind === 'opposed'
+        && vFav.gainMult > 1 && vFav.lossMult < 1 && vOpp.gainMult < 1 && vOpp.lossMult > 1
+        && Arena.dailyLimit('vampire', 'new_moon') === Arena.baseAttacks + 1 && Arena.dailyLimit('vampire', 'full_moon') === Arena.baseAttacks
+        && Arena.dailyLimit('werewolf', 'full_moon') === Arena.baseAttacks + 1
+        && Arena.moonEffect('vampire', 'waxing_moon').kind === 'neutral';
+    });
+    safe('Arena: cota diária consome e renova ao virar o dia', () => {
+      const st = Arena.createDefault(); const t1 = new Date(2026, 5, 10, 12).getTime(), t2 = new Date(2026, 5, 11, 0, 5).getTime();
+      Arena.rolloverDay(st, t1); st.attacksUsed = 5;
+      const before = Arena.attacksLeft(st, 'vampire', 'waxing_moon', t1);
+      const after = Arena.attacksLeft(st, 'vampire', 'waxing_moon', t2);
+      return before === 0 && after === Arena.baseAttacks;
+    });
+    safe('Arena: no máximo 2 invasões por dia, determinísticas e só as vencidas são devidas', () => {
+      const st = Arena.createDefault(); let maxN = 0, total = 0;
+      for (let d = 1; d <= 60; d++) {
+        const key = Arena.dayKey(new Date(2026, 6, d).getTime());
+        const sch = Arena.scheduleInvasions(st, key);
+        maxN = Math.max(maxN, sch.length); total += sch.length;
+        if (JSON.stringify(sch) !== JSON.stringify(Arena.scheduleInvasions(st, key))) return false;
+      }
+      const key = '2026-08-05'; const start = Arena.dayStart(key);
+      const sched = Arena.scheduleInvasions(st, key);
+      const dueEarly = Arena.dueInvasions(st, start + 1000).filter(e => e.day === key).length;
+      const dueEnd = Arena.dueInvasions(st, start + 86399000).filter(e => e.day === key).length;
+      return maxN <= 2 && total / 60 < 1.3 && dueEarly === 0 && dueEnd === sched.length;
+    });
+    safe('Arena: invasão resolvida não repete e escudo bloqueia', () => {
+      const st = Arena.createDefault(); const now = new Date(2026, 8, 1, 23, 59).getTime();
+      const due = Arena.dueInvasions(st, now);
+      due.forEach(ev => Arena.markResolved(st, ev));
+      const again = Arena.dueInvasions(st, now);
+      st.shieldUntil = now + 1000;
+      return again.length === 0 && Arena.isShielded(st, now) && !Arena.isShielded(st, now + 2000);
+    });
+    safe('Arena: roubo de ouro limitado e invasor próximo da sua Glória', () => {
+      const st = Arena.createDefault(); const rivals = Arena.generateRivals('werewolf', st.serverSeed, 10, 0);
+      const inv = Arena.pickInvader(st, rivals, { day: '2026-01-01', idx: 0 });
+      return Arena.lootStolen(1e9, 10) === 400 && Arena.lootStolen(100, 10) === 2 && Arena.lootStolen(0, 10) === 0 && Math.abs(inv.rating - st.rating) <= 300;
+    });
+    safe('Arena: virada de temporada premia por posição, exige participação e comprime a Glória', () => {
+      const st = Arena.createDefault(); const t0 = new Date(2026, 9, 5, 12).getTime();
+      Arena.rollSeason(st, 'vampire', 20, t0);
+      st.rating = 1800; st.seasonAttacks = 10;
+      const res = Arena.rollSeason(st, 'vampire', 20, t0 + 8 * 86400000);
+      const s2 = Arena.createDefault(); Arena.rollSeason(s2, 'vampire', 20, t0); s2.seasonAttacks = 1;
+      const res2 = Arena.rollSeason(s2, 'vampire', 20, t0 + 8 * 86400000);
+      return res.reward && res.reward.shards >= 2 && st.rating === 1400 && st.seasonAttacks === 0 && res2.reward === null
+        && Arena.rollSeason(st, 'vampire', 20, t0 + 8 * 86400000) === null;
+    });
+    safe('Arena: seasonId vira na segunda-feira à meia-noite', () => {
+      const sun = new Date(2026, 11, 6, 23, 59).getTime(), mon = new Date(2026, 11, 7, 0, 1).getTime();
+      return Arena.seasonId(mon) === Arena.seasonId(sun) + 1 && Arena.seasonEndsAt(sun) > sun && Arena.seasonEndsAt(sun) <= mon;
+    });
+    safe('Arena: estado sanitizado (lixo, XSS, escudo no futuro) e padrão em save antigo', () => {
+      const a = Arena.sanitize({ rating: 'x', attacksUsed: 99999, shieldUntil: 9e15, log: [{ rival: '<b>x</b>', delta: 1e9, kind: 'hack' }, 3], day: 'abc' });
+      const old = StateManager.migrateAndSanitize({ name: 'Velho', level: 4 });
+      return a.rating === 1000 && a.attacksUsed === 100 && a.shieldUntil <= Date.now() + 5 * 3600 * 1000 && a.day === ''
+        && a.log.length === 1 && !/[<>]/.test(a.log[0].rival) && a.log[0].delta === 5000 && a.log[0].kind === 'attack'
+        && old.arena.serverSeed > 0 && old.lifetime.arenaWins === 0;
+    });
+    safe('Arena: rival não gera Nêmesis; conquista Gladiador da Noite existe', () => {
+      const st = freshState();
+      return Nemesis.onDefeat(st, { name: 'R', level: 9, isRival: true }, () => 0) === null
+        && GameConfig.achievements.some(a => a.id === 'arena') && Narrative.getTitle({ arenaWins: 5 }) !== '';
     });
 
     // ---- Infra ------------------------------------------------------------

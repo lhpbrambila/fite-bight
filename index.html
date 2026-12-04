@@ -111,11 +111,12 @@
 
       <!-- ABA 2: COMBATE (CAÇADA, ABISMO, BESTIÁRIO, MISSÕES) -->
       <section id="tab-hunt" class="tab-panel">
-        <div class="subtabs-4">
+        <div class="subtabs-5">
           <button class="btn btn-sm btn-primary" id="subtab-h-hunt"><span data-icon="nav.hunt" data-size="xs"></span> Caça</button>
           <button class="btn btn-sm" id="subtab-h-abyss"><span data-icon="subtabs.abyss" data-size="xs"></span> Abismo</button>
           <button class="btn btn-sm" id="subtab-h-bestiary"><span data-icon="subtabs.bestiary" data-size="xs"></span> Bestiário</button>
           <button class="btn btn-sm" id="subtab-h-quests"><span data-icon="subtabs.quests" data-size="xs"></span> Missões</button>
+          <button class="btn btn-sm" id="subtab-h-arena"><span data-icon="combat.target" data-size="xs"></span> Arena</button>
         </div>
 
         <div id="panel-h-hunt">
@@ -175,6 +176,22 @@
           <div class="card">
             <div class="card-title"><span style="display:inline-flex; align-items:center; gap:6px;"><span data-icon="subtabs.quests" data-size="sm" data-tone="gold"></span> Missões Ativas</span></div>
             <div id="quests-list" style="display:flex; flex-direction:column; gap:8px;"></div>
+          </div>
+        </div>
+
+        <div id="panel-h-arena" style="display:none;">
+          <div class="card arena-card">
+            <div class="card-title"><span style="display:inline-flex; align-items:center; gap:6px;"><span data-icon="combat.target" data-size="sm" data-tone="crimson"></span> Arena Noturna</span><span id="ui-arena-season" class="small muted"></span></div>
+            <div id="ui-arena-summary"></div>
+            <div id="ui-arena-moon" class="arena-moon"></div>
+          </div>
+          <div class="card" style="margin-top:12px;">
+            <div class="card-title"><span id="ui-arena-rank-title">Ranking do Servidor</span></div>
+            <div id="arena-ranking" class="arena-ranking"></div>
+          </div>
+          <div class="card" style="margin-top:12px;">
+            <div class="card-title"><span>Crônicas da Arena</span></div>
+            <div id="arena-log"></div>
           </div>
         </div>
 

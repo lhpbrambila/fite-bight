@@ -1,3 +1,15 @@
+# Changelog
+
+## V5.3 — Arena Noturna
+- **Nova aba Combate → Arena**: ranking de um servidor fictício (40 rivais determinísticos). **Vampiros enfrentam lobisomens e vice-versa.**
+- **Glória** estilo Elo (começa em 1000). Dificuldade indicada por rival (Fácil / Equilibrado / Difícil / Mortal).
+- **Limite diário**: 5 ataques/dia (+1 na lua favorável à sua linhagem). Exige nível 5 e HP ≥ 40%.
+- **Fases da lua**: lua da sua linhagem (Glória +30%, perdas −30%), lua hostil (−20% / perdas +30%), crescente (+10%), minguante (perdas −15%).
+- **Invasões**: rivais podem atacar você, no máximo 2/dia, com escudo de 4h após uma derrota; saque limitado (≤2% do ouro e nível×40). Defesas vencidas dão ouro.
+- **Temporadas semanais** (segunda 00:00): Glória comprimida 50% rumo a 1000 e recompensas por posição (mín. 3 ataques).
+- A Arena persiste através do Despertar. Conquista nova: **Gladiador da Noite**.
+- Corrigido o nome da fase duplicado na linha da lua. SW cache v8. 72 testes passando.
+
 # Noctis Dominion — V5.2
 - **Novos Alvos** agora realmente muda a lista: 12 inimigos (4 por faixa de dificuldade), nível e atributos com variação, e **afixos** (Blindado, Frenético, Espectral, Titânico) que alteram o perfil do inimigo e dão escolha tática. O sorteio evita repetir os nomes da rodada anterior e há aviso + animação.
 - **Expedições**: o tempo escolhido (2/8/24 h) fica destacado no botão, o resumo mostra "Duração selecionada", o horário estimado de retorno (e a duração real com o bônus do esquadrão), e o botão de envio informa a duração.

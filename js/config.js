@@ -255,12 +255,31 @@ export const GameConfig = {
     }
   ],
 
+  // 4b. ARENA NOTURNA (PvP contra rivais de um servidor fictício)
+  arena: {
+    moon: {
+      favored:   { gainMult: 1.30, lossMult: 0.70, extraAttacks: 1, text: 'Lua da sua linhagem: Glória +30%, perdas −30% e +1 ataque diário.' },
+      opposed:   { gainMult: 0.80, lossMult: 1.30, extraAttacks: 0, text: 'Lua hostil à sua linhagem: Glória −20% e perdas +30%.' },
+      waxing_moon: { gainMult: 1.10, lossMult: 1.00, extraAttacks: 0, text: 'Glória +10%.' },
+      waning_moon: { gainMult: 1.00, lossMult: 0.85, extraAttacks: 0, text: 'perdas de Glória −15%.' },
+      neutral:   { gainMult: 1.00, lossMult: 1.00, extraAttacks: 0, text: 'Sem influência da lua na Arena.' }
+    },
+    seasonRewards: [
+      { maxRank: 1,  shards: 25, scrap: 150, goldPerLevel: 400 },
+      { maxRank: 3,  shards: 15, scrap: 100, goldPerLevel: 250 },
+      { maxRank: 10, shards: 8,  scrap: 60,  goldPerLevel: 150 },
+      { maxRank: 20, shards: 4,  scrap: 30,  goldPerLevel: 80 },
+      { maxRank: 999, shards: 2, scrap: 15,  goldPerLevel: 40 }
+    ]
+  },
+
   // 5. CONQUISTAS ESCALONADAS
   achievements: [
     { id: 'kills', name: 'Ceifador da Noite', statKey: 'totalKills', tiers: [50, 250, 1000, 5000], iconKey: 'nav.hunt' },
     { id: 'gold',  name: 'Magnata Sombrio',   statKey: 'totalGoldEarned', tiers: [5000, 100000, 2500000, 50000000], iconKey: 'currency.gold' },
     { id: 'abyss', name: 'Andarilho do Abismo',statKey: 'maxAbyssFloor', tiers: [10, 25, 50, 100], iconKey: 'subtabs.abyss' },
     { id: 'exped', name: 'Mestre de Expedições',statKey: 'expeditionsCompleted', tiers: [3, 15, 50, 150], iconKey: 'domain.expedition' },
+    { id: 'arena', name: 'Gladiador da Noite', statKey: 'arenaWins', tiers: [5, 25, 100, 300], iconKey: 'nav.hunt' },
     { id: 'nemesis', name: 'Algoz de Nêmesis', statKey: 'nemesisSlain', tiers: [1, 5, 15, 40], iconKey: 'combat.boss' }
   ],
 

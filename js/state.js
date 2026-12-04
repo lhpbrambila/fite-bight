@@ -12,6 +12,7 @@ import { CloudSync } from './supabase.js';
 import { detectDrift } from './sync.js';
 import { Nemesis } from './nemesis.js';
 import { Hall } from './hall.js';
+import { Arena } from './arena.js';
 
 const DEVICE_KEY = 'noctis_dominion_device_v1';
 const SLOTS = ['weapon', 'armor', 'relic'];
@@ -158,12 +159,14 @@ export const StateManager = {
       challenges: { active: null, completed: {} },
 
       nemesis: null,
+      arena: Arena.createDefault(),
       hall: [],
       potionFatigue: { windowStart: 0, count: 0 },
       lifeStartedAt: now,
 
       lifetime: {
         nemesisSlain: 0,
+        arenaWins: 0,
         totalKills: 0,
         totalGoldEarned: 120,
         maxAbyssFloor: 0,
@@ -460,11 +463,13 @@ export const StateManager = {
         count: SafeMath.int(src.potionFatigue?.count, 0, 50)
       },
       nemesis: Nemesis.sanitize(src.nemesis),
+      arena: Arena.sanitize(src.arena, now),
       hall: Hall.sanitize(src.hall),
       lifeStartedAt: Math.min(now, SafeMath.int(src.lifeStartedAt || now, 0, 1e15)),
 
       lifetime: {
         nemesisSlain: SafeMath.int(lt.nemesisSlain, 0, 1e9),
+        arenaWins: SafeMath.int(lt.arenaWins, 0, 1e9),
         totalKills: SafeMath.int(lt.totalKills, 0, 1e15),
         totalGoldEarned: SafeMath.clamp(lt.totalGoldEarned ?? 0, 0, 1e18),
         maxAbyssFloor: SafeMath.int(lt.maxAbyssFloor, 0, 1e9),

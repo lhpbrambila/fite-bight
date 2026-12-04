@@ -22,6 +22,7 @@ import { CloudSync } from './supabase.js';
 import { Narrative } from './narrative.js';
 import { Nemesis } from './nemesis.js';
 import { Hall } from './hall.js';
+import { Arena } from './arena.js';
 import { FX } from './fx.js';
 import { decideSync, detectDrift, summarizeSave, SYNC_REASON_TEXT } from './sync.js';
 
@@ -122,6 +123,24 @@ function appendFrame(res, html, kind = 'info') {
 
 const safeNem = (n) => ({ ...n, name: escapeHtml(n.name), epithet: escapeHtml(n.epithet) });
 
+function applyArenaAttack(res, enemy) {
+  const s = StateManager.state;
+  const phase = WorldSystems.getCurrentMoonPhase();
+  const fx = Arena.moonEffect(s.faction, phase.id);
+  const rivals = Arena.currentRivals(s);
+  const rival = rivals.find(r => r.id === enemy.id) || { rating: s.arena.rating };
+  const delta = Arena.gloryDelta(s.arena, rival, res.won, fx, 'attack');
+  Arena.applyGlory(s.arena, delta);
+  if (res.won) s.lifetime.arenaWins += 1;
+  const rank = Arena.rankOf(s.arena, rivals);
+  s.arena.bestRank = s.arena.bestRank ? Math.min(s.arena.bestRank, rank) : rank;
+  Arena.pushLog(s.arena, { t: Date.now(), kind: 'attack', rival: enemy.name, won: res.won, delta, gold: res.won ? res.rewardGold : 0, moon: phase.name });
+  res.arenaDelta = delta;
+  const line = res.won ? Narrative.arenaWin(enemy) : Narrative.arenaLose(enemy);
+  appendFrame(res, `<span class="log-lore">${escapeHtml(line)}</span>`, 'lore');
+  appendFrame(res, `<span class="${res.won ? 'log-win' : 'log-lose'}">Glória ${delta >= 0 ? '+' : ''}${delta} • Posição #${rank} (${escapeHtml(phase.name)})</span>`, res.won ? 'win' : 'lose');
+}
+
 function executeSingleBattle(enemy, { milestoneBoss = false, abyss = false } = {}) {
   const s = StateManager.state;
   const res = CombatEngine.simulateBattle(s, enemy);
@@ -186,6 +205,8 @@ function executeSingleBattle(enemy, { milestoneBoss = false, abyss = false } = {
       }
     }
   }
+
+  if (enemy.isRival) applyArenaAttack(res, enemy);
 
   if (res.levelUps > 0) {
     appendFrame(res, `<span class="log-win">${escapeHtml(Narrative.levelUpLine(s.level))}</span>`, 'levelup');
@@ -274,6 +295,7 @@ function tickLoop() {
   if (rawDt < 0) { s.lastTickTime = now; return; }              // relógio do aparelho voltou
   if (rawDt > GameConfig.curves.maxTickGapSec) {                // aba suspensa / aparelho dormiu
     processOfflineProgress();
+    processArena(Date.now());
     return;
   }
   s.lastTickTime = now;
@@ -287,9 +309,71 @@ function tickLoop() {
   if (passivePerSec > 0) addGold(passivePerSec * rawDt);
 
   notifyTimers(now);
+  if (Game.ticks % 30 === 0) processArena(now);
 
   Game.ticks++;
   if (Game.ticks % 10 === 0) StateManager.save();
+}
+
+/** Vira dia/temporada e resolve invasões ao covil (poucas por dia, com escudo após derrota). */
+function processArena(now = Date.now()) {
+  const s = StateManager.state;
+  if (!s?.created) return;
+  const a = s.arena;
+  let changed = Arena.rolloverDay(a, now);
+
+  const season = Arena.rollSeason(a, s.faction, s.level, now);
+  if (season) {
+    changed = true;
+    if (season.reward) {
+      const r = season.reward;
+      s.materials.lunarShards += r.shards;
+      s.materials.scrap += r.scrap;
+      addGold(r.gold);
+      UI.showToast(`Temporada da Arena encerrada: posição #${season.rank}! +${r.shards} Frag. Lunares, +${r.scrap} Sucata, +${SafeMath.formatNumber(r.gold)} Ouro.`);
+      FX.play('levelup');
+    } else {
+      UI.showToast(`Temporada da Arena encerrada: posição #${season.rank}. (Faça ${Arena.minSeasonAttacks}+ ataques para receber recompensa.)`);
+    }
+  }
+
+  if (s.level < Arena.minLevel) {
+    Arena.skipAllPast(a, now);
+  } else {
+    const due = Arena.dueInvasions(a, now);
+    if (due.length) {
+      const rivals = Arena.currentRivals(s, now);
+      const maxHpOf = (st) => Formulas.getCombatProfile(Formulas.getEffectiveStats(st), st.level, st).maxHp;
+      let won = 0, lost = 0, sum = 0;
+      for (const ev of due) {
+        if (Arena.isShielded(a, ev.at)) { Arena.markResolved(a, ev); continue; }
+        const inv = Arena.pickInvader(a, rivals, ev);
+        const clone = JSON.parse(JSON.stringify(s));
+        clone.currentHp = maxHpOf(clone);
+        const res = CombatEngine.simulateBattle(clone, Arena.toEnemy(inv, s.faction), { lore: false, nowMs: ev.at });
+        const phase = WorldSystems.getCurrentMoonPhase(ev.at);
+        const fx = Arena.moonEffect(s.faction, phase.id);
+        const delta = Arena.gloryDelta(a, inv, res.won, fx, 'defense');
+        Arena.applyGlory(a, delta);
+        let goldDelta;
+        if (res.won) { goldDelta = Arena.defenseReward(s.level); addGold(goldDelta); won++; }
+        else { goldDelta = -Arena.lootStolen(s.gold, s.level); s.gold = Math.max(0, s.gold + goldDelta); a.shieldUntil = ev.at + Arena.shieldHours * 3600 * 1000; lost++; }
+        sum += delta;
+        Arena.pushLog(a, { t: ev.at, kind: 'defense', rival: inv.name, won: res.won, delta, gold: goldDelta, moon: phase.name });
+        Arena.markResolved(a, ev);
+        changed = true;
+      }
+      if (won + lost > 0) {
+        UI.showToast(`Invasão ao covil: ${won} repelida(s), ${lost} perdida(s) • Glória ${sum >= 0 ? '+' : ''}${sum}.`);
+        FX.play(lost > 0 ? 'lose' : 'win');
+        checkAchievements();
+      }
+    }
+  }
+  if (changed) {
+    StateManager.save();
+    if (UI.activeTab === 'tab-hunt' && UI.subtab.hunt === 'arena') UI.renderTab('tab-hunt');
+  }
 }
 
 function notifyTimers(now) {
@@ -340,6 +424,7 @@ function performPrestigeReset(essenceGain, challengeId) {
   const fresh = StateManager.createDefaultState(old.name, old.faction);
   fresh.hall = hall;
   fresh.nemesis = null; // o Despertar apaga o rancor
+  fresh.arena = old.arena; // o servidor e a Glória sobrevivem ao Despertar
   fresh.prestige = {
     ...old.prestige,
     count: old.prestige.count + (essenceGain > 0 ? 1 : 0),
@@ -688,6 +773,24 @@ function buildCallbacks() {
       const cost = Nemesis.energyCost();
       if (!s.nemesis || s.currentEnergy < cost || s.activity.type !== 'idle') return;
       startBattle(Nemesis.generateEnemy(s.nemesis, s.level), {}, () => { s.currentEnergy -= cost; });
+    },
+
+    onArenaAttack(rivalId) {
+      const s = StateManager.state;
+      if (s.level < Arena.minLevel) { UI.showToast(`A Arena abre no nível ${Arena.minLevel}.`); return; }
+      if (s.activity.type !== 'idle') return;
+      const now = Date.now();
+      const phase = WorldSystems.getCurrentMoonPhase(now);
+      if (Arena.attacksLeft(s.arena, s.faction, phase.id, now) <= 0) { UI.showToast('Sem ataques restantes hoje. A cota renova à meia-noite.'); return; }
+      const maxHp = Formulas.getCombatProfile(Formulas.getEffectiveStats(s), s.level, s).maxHp;
+      if (s.currentHp < maxHp * Arena.minHpPct) { UI.showToast(`Você está ferido demais para a Arena (mín. ${Math.round(Arena.minHpPct * 100)}% da vida).`); return; }
+      const rival = Arena.currentRivals(s, now).find(r => r.id === rivalId);
+      if (!rival) return;
+      startBattle(Arena.toEnemy(rival, s.faction), {}, () => {
+        Arena.rolloverDay(s.arena, now);
+        s.arena.attacksUsed += 1;
+        s.arena.seasonAttacks += 1;
+      });
     },
 
     onFightAbyss() {
@@ -1164,6 +1267,7 @@ function bootGame() {
   seedAchievementTiers();
   clampResources();
   processOfflineProgress();
+  processArena(Date.now());
 
   if (!Game.booted) {
     Game.booted = true;

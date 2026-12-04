@@ -19,6 +19,7 @@ import { Narrative } from './narrative.js';
 import { FX } from './fx.js';
 import { Nemesis } from './nemesis.js';
 import { Hall } from './hall.js';
+import { Arena } from './arena.js';
 
 const STAT_META = [
   { key: 'strength', label: 'Força', iconKey: 'stats.strength', tone: 'crimson', desc: 'Dano físico e sangramento.' },
@@ -29,7 +30,7 @@ const STAT_META = [
 const SLOT_NAMES = { weapon: 'Arma', armor: 'Armadura', relic: 'Relíquia' };
 const STAT_SHORT = { strength: 'FOR', defense: 'DEF', agility: 'AGI', vitality: 'VIT' };
 const SUBTABS = {
-  hunt: ['hunt', 'abyss', 'bestiary', 'quests'],
+  hunt: ['hunt', 'abyss', 'bestiary', 'quests', 'arena'],
   work: ['work', 'clan'],
   prestige: ['awaken', 'challenges', 'hall'],
   settings: ['stats', 'backup']
@@ -422,6 +423,7 @@ export const UI = {
       if (state.expedition) this.updateExpeditionPanel(now);
     }
     if (this.activeTab === 'tab-hunt' && this.subtab.hunt === 'hunt') this.updateBossButton();
+    if (this.activeTab === 'tab-hunt' && this.subtab.hunt === 'arena') this.updateArenaClock();
     if (this.activeTab === 'tab-character') this.updateHeroDerived();
     if (this.activeTab === 'tab-settings' && this.subtab.settings === 'backup') this.updateCloudCard();
     this.applyNeeds();
@@ -571,6 +573,8 @@ export const UI = {
       this.renderNemesis();
     } else if (sub === 'abyss') {
       this.renderAbyss();
+    } else if (sub === 'arena') {
+      this.renderArena();
     } else if (sub === 'bestiary') {
       $('bestiary-list').innerHTML = ABYSS_SPECIES.map(sp => {
         const kills = state.bestiary[sp.id] || 0;
@@ -607,6 +611,86 @@ export const UI = {
         q.appendChild(row);
       });
     }
+  },
+
+  // ==========================================================================
+  // ARENA NOTURNA
+  // ==========================================================================
+  updateArenaClock() {
+    const el = $('ui-arena-season');
+    if (!el) return;
+    const left = Math.max(0, Math.floor((Arena.seasonEndsAt(Date.now()) - Date.now()) / 1000));
+    const d = Math.floor(left / 86400);
+    const txt = `Temporada termina em ${d > 0 ? `${d}d ` : ''}${hms(left % 86400)}`;
+    if (el.textContent !== txt) el.textContent = txt;
+  },
+
+  renderArena() {
+    const s = StateManager.state;
+    const a = s.arena;
+    const now = Date.now();
+    Arena.rolloverDay(a, now);
+    const phase = WorldSystems.getCurrentMoonPhase(now);
+    const fx = Arena.moonEffect(s.faction, phase.id);
+    const foe = GameConfig.factions[Arena.rivalFaction(s.faction)];
+    const limit = Arena.dailyLimit(s.faction, phase.id);
+    const left = Math.max(0, limit - a.attacksUsed);
+    const locked = s.level < Arena.minLevel;
+    const rivals = Arena.currentRivals(s, now);
+    const stand = Arena.standings(a, rivals, s.name, s.level);
+    const me = stand.find(e => e.isPlayer);
+    const eff = Formulas.getEffectiveStats(s);
+    const shield = Arena.isShielded(a, now) ? Math.ceil((a.shieldUntil - now) / 60000) : 0;
+    this.updateArenaClock();
+
+    const fxClass = fx.kind === 'favored' ? 'pos' : (fx.kind === 'opposed' ? 'neg' : 'muted');
+    $('ui-arena-summary').innerHTML = locked
+      ? `<p class="warn-line">A Arena abre no nível ${Arena.minLevel}. Continue caçando nas sombras.</p>`
+      : `<div class="arena-stats">
+           <div>Glória<strong>${fmt(a.rating)}</strong></div>
+           <div>Posição<strong>#${me.rank}/${stand.length}</strong></div>
+           <div>Ataques hoje<strong>${left}/${limit}</strong></div>
+           <div>Vitórias<strong>${fmt(s.lifetime.arenaWins)}</strong></div>
+         </div>
+         <p class="target-sub">Você enfrenta <strong>${escapeHtml(foe.name)}s</strong> do servidor Vale das Sombras. Eles também invadem o seu covil (no máx. ${Arena.maxInvasionsPerDay} por dia).</p>
+         ${shield ? `<p class="target-sub pos">Escudo sombrio ativo por mais ${shield} min (sem invasões).</p>` : ''}
+         ${a.lastSeason ? `<p class="target-sub">Última temporada: posição #${a.lastSeason.rank}${a.lastSeason.reward ? ` • +${a.lastSeason.reward.shards} Frag. Lunares` : ''}.</p>` : ''}`;
+    $('ui-arena-moon').innerHTML = `${iconHTML(phase.iconKey || `moon.${phase.id}`, { size: 'sm', tone: 'moon' })} <strong>${escapeHtml(phase.name)}:</strong> <span class="${fxClass}">${escapeHtml(fx.text)}</span>`;
+
+    const box = $('arena-ranking');
+    box.innerHTML = '';
+    const attackBlocked = locked || left <= 0;
+    stand.forEach(e => {
+      const row = document.createElement('div');
+      row.className = `arena-row ${e.isPlayer ? 'me' : ''}`;
+      if (e.isPlayer) {
+        row.innerHTML = `<span class="arena-pos">#${e.rank}</span><div class="grow"><strong>${escapeHtml(e.name)} (você)</strong><div class="target-sub">Nv ${e.level} • Glória ${fmt(e.rating)}</div></div>`;
+      } else {
+        const r = rivals.find(x => x.id === e.id);
+        const diff = Arena.difficulty(eff, r);
+        row.innerHTML = `
+          <span class="arena-pos">#${e.rank}</span>
+          <div class="grow"><strong>${escapeHtml(e.name)}</strong> <span class="arena-clan">${escapeHtml(e.clan)}</span>
+            <div class="target-sub">Nv ${e.level} • ${escapeHtml(r.archetypeLabel)} • Glória ${fmt(e.rating)} • <span class="diff-${diff.id}">${diff.label}</span></div></div>
+          <button class="btn btn-primary btn-sm" data-need data-idle="1" ${attackBlocked ? 'data-hard="1"' : ''}>Atacar</button>`;
+        row.querySelector('button').addEventListener('click', () => this.cb.onArenaAttack(e.id));
+      }
+      box.appendChild(row);
+    });
+    const meRow = box.querySelector('.arena-row.me');
+    if (meRow) box.scrollTop = Math.max(0, meRow.offsetTop - box.clientHeight / 2);
+
+    const log = [...a.log].reverse();
+    $('arena-log').innerHTML = log.length === 0
+      ? '<p class="muted center">Nenhum duelo registrado ainda.</p>'
+      : log.map(e => {
+        const when = new Date(e.t).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+        const verb = e.kind === 'attack'
+          ? (e.won ? 'Você derrotou' : 'Você perdeu para')
+          : (e.won ? 'Você repeliu a invasão de' : 'Invadido por');
+        const gold = e.gold ? ` • ${e.gold > 0 ? '+' : ''}${fmt(e.gold)} Ouro` : '';
+        return `<div class="arena-log-row ${e.won ? 'win' : 'lose'}"><span class="muted small">${when}</span> ${verb} <strong>${escapeHtml(e.rival)}</strong> • Glória <span class="${e.delta >= 0 ? 'pos' : 'neg'}">${e.delta >= 0 ? '+' : ''}${e.delta}</span>${gold} <span class="muted small">(${escapeHtml(e.moon)})</span></div>`;
+      }).join('');
   },
 
   renderNemesis() {
@@ -1243,6 +1327,7 @@ export const UI = {
     $('hud-e-name').classList.toggle('boss', Boolean(meta.isBoss));
     hud.classList.remove('hidden');
     logBox.innerHTML = '';
+    hud.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
     this._setHud(meta, meta.playerMaxHp, meta.enemyMaxHp);
 
     const finish = () => {

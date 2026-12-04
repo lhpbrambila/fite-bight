@@ -25,7 +25,7 @@ export const Nemesis = {
 
   /** Chamado em toda derrota numa caçada comum ou contra o próprio Nêmesis. Retorna evento ou null. */
   onDefeat(state, enemy, rng = Math.random) {
-    if (!enemy || enemy.isAbyss || (enemy.isBoss && !enemy.isNemesis)) return null;
+    if (!enemy || enemy.isAbyss || enemy.isRival || (enemy.isBoss && !enemy.isNemesis)) return null;
     if (state.nemesis && enemy.isNemesis) {
       const n = state.nemesis;
       n.wins = Math.min(this.maxWins, n.wins + 1);

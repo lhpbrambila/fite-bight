@@ -1,13 +1,13 @@
 // Noctis Dominion — Service Worker (V5)
 // Estratégia: assets locais em stale-while-revalidate; CDN do Supabase em cache de runtime;
 // chamadas ao supabase.co NUNCA são interceptadas (sempre rede, sem cache de dados de conta).
-const CACHE_NAME = 'noctis-dominion-v7';
+const CACHE_NAME = 'noctis-dominion-v8';
 const ASSETS = [
   './', './index.html', './manifest.json',
   './css/style.css', './css/icons.css',
   './js/utils.js', './js/config.js', './js/icons.js', './js/formulas.js', './js/generators.js',
   './js/systems.js', './js/abyss.js', './js/state.js', './js/combat.js', './js/narrative.js',
-  './js/fx.js', './js/nemesis.js', './js/hall.js', './js/sync.js', './js/supabase.js', './js/tests.js', './js/ui.js', './js/main.js',
+  './js/fx.js', './js/nemesis.js', './js/arena.js', './js/hall.js', './js/sync.js', './js/supabase.js', './js/tests.js', './js/ui.js', './js/main.js',
   './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png'
 ];
 

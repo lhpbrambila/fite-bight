@@ -69,10 +69,14 @@ export const CombatEngine = {
     const frames = [];
     const push = (html, kind = 'info') => frames.push({ html, kind, pHp: Math.max(0, Math.floor(pHp)), eHp: Math.max(0, Math.floor(eHp)) });
 
-    const tag = (enemy.isBoss || enemy.isNemesis)
+    const tag = (enemy.isBoss || enemy.isNemesis || enemy.isRival)
       ? `${iconHTML('combat.boss', { size: 'xs', tone: 'gold' })}<strong>[${escapeHtml(enemy.tier)}]</strong> `
       : `${iconHTML('nav.hunt', { size: 'xs' })}`;
-    push(`${tag}<strong>${pName}</strong> (HP ${fmt(pHp)}) vs <strong>${eName}</strong> (HP ${fmt(eHp)})`, (enemy.isBoss || enemy.isNemesis) ? 'boss' : 'info');
+    push(`${tag}<strong>${pName}</strong> (HP ${fmt(pHp)}) vs <strong>${eName}</strong> (HP ${fmt(eHp)})`, (enemy.isBoss || enemy.isNemesis || enemy.isRival) ? 'boss' : 'info');
+
+    if (withLore && enemy.isRival) {
+      Narrative.arenaIntro(enemy, playerState.faction, rng).forEach(line => push(`<span class="log-lore">${escapeHtml(line)}</span>`, 'lore'));
+    }
 
     if (withLore && enemy.isNemesis) {
       Narrative.nemesisIntro(enemy, rng).forEach(line => push(`<span class="log-lore">${escapeHtml(line)}</span>`, 'lore'));
